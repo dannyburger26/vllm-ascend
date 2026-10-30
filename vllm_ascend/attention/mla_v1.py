@@ -22,8 +22,17 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
+from vllm_ascend.attention.attention_mask import (
+    AttentionMaskBuilder,
+    tree_fia_bsnd_shape,
+)
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.tree_spec import (
+    MlaTreeSpecAdapter,
+    tree_decode_threshold,
+    tree_spec_enabled,
+    tree_treat_short_extends_as_decodes,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     ascend_chunked_prefill_workspace_size,
@@ -417,14 +426,19 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
 
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
+        self.tree_spec_enabled = tree_spec_enabled()
+        self.tree_adapter = MlaTreeSpecAdapter() if self.tree_spec_enabled else None
         if self.speculative_config:
             spec_token_num = self.speculative_config.num_speculative_tokens
-            self.decode_threshold += spec_token_num
-            assert self.decode_threshold <= 16, (
-                f"decode_threshold exceeded \
-                npu_fused_infer_attention_score TND layout's limit of 16, \
-                got {self.decode_threshold}"
-            )
+            if self.tree_spec_enabled:
+                self.decode_threshold = tree_decode_threshold(vllm_config)
+            else:
+                self.decode_threshold = 1 + spec_token_num
+                assert self.decode_threshold <= 16, (
+                    f"decode_threshold exceeded \
+                    npu_fused_infer_attention_score TND layout's limit of 16, \
+                    got {self.decode_threshold}"
+                )
 
         self.reorder_batch_threshold = self.decode_threshold
         self.rope_dim = self.model_config.hf_text_config.qk_rope_head_dim
@@ -448,6 +462,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.query_lens: torch.Tensor = None
         self.seq_lens: torch.Tensor = None
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
+        if self.tree_adapter is not None:
+            self.tree_adapter.configure_builder(self, vllm_config, device)
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -597,7 +613,11 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
-                treat_short_extends_as_decodes=common_attn_metadata.context_parallel_metadata is None,
+                treat_short_extends_as_decodes=tree_treat_short_extends_as_decodes(
+                    common_attn_metadata,
+                    tree_enabled=self.tree_spec_enabled,
+                    extra_disable=False,
+                ),
             )
         )
         self.set_num_actual_tokens(common_attn_metadata)
@@ -832,7 +852,15 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             seq_lens_device=seq_lens_device[: len(seq_lens_list)],
             seq_lens_list=seq_lens_list,
             max_seq_lens=max_seq_lens,
-            attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
+            attn_mask=self.attn_mask_builder.get_attention_mask(
+                common_attn_metadata.causal,
+                self.model_config,
+                tree_visibility=common_attn_metadata.tree_visibility,
+                seq_lens=self.seq_lens,
+                num_decode=self.num_decodes,
+                num_tokens=common_attn_metadata.num_actual_tokens,
+                for_capture=common_attn_metadata.for_cudagraph_capture,
+            ),
             actual_seq_lengths_q=actual_seq_lengths_q,
             sin=sin[: self.num_decode_tokens, ...],
             cos=cos[: self.num_decode_tokens, ...],
@@ -1031,6 +1059,64 @@ class AscendMLAImpl(MLAAttentionImpl):
                     attn_count = attn_count + 1
                 else:
                     attn_metadata_current = attn_metadata
+
+                tree_bsnd = param[20] if len(param) >= 21 else None
+                if tree_bsnd is not None:
+                    k, q_len = tree_bsnd
+                    tree_meta = attn_metadata_current[key].decode
+                    if tree_meta is None or tree_meta.attn_mask is None:
+                        raise RuntimeError(
+                            "MLA tree graph replay is missing decode attention metadata"
+                        )
+                    if (
+                        tree_meta.block_table.shape[0] < k
+                        or len(tree_meta.seq_lens_list) < k
+                    ):
+                        raise RuntimeError(
+                            "MLA tree graph replay metadata is smaller than "
+                            f"the captured batch ({k})"
+                        )
+                    block_table = tree_meta.block_table[:k]
+                    seq_lens_list = list(tree_meta.seq_lens_list[:k])
+                    actual_seq_lengths = [q_len] * k
+                    tree_attn_mask = AttentionMaskBuilder(
+                        tree_meta.attn_mask.device
+                    ).as_bsnd_fia_mask(
+                        tree_meta.attn_mask,
+                        k,
+                        q_len,
+                    )
+                    if (
+                        tree_attn_mask is None
+                        or tree_attn_mask.data_ptr() != attn_mask.data_ptr()
+                    ):
+                        raise RuntimeError(
+                            "MLA tree mask buffer changed after graph capture"
+                        )
+                    torch.npu.graph_task_update_begin(update_stream, handle)
+                    torch_npu.npu_fused_infer_attention_score_v2.out(
+                        q_nope,
+                        k_nope,
+                        k_nope,
+                        query_rope=q_pe,
+                        key_rope=k_pe,
+                        num_query_heads=num_heads,
+                        num_key_value_heads=num_kv_heads,
+                        input_layout="BSND",
+                        atten_mask=tree_attn_mask,
+                        sparse_mode=0,
+                        softmax_scale=scale,
+                        block_table=block_table,
+                        block_size=block_size,
+                        actual_seq_kvlen=seq_lens_list,
+                        actual_seq_qlen=actual_seq_lengths,
+                        return_softmax_lse=False,
+                        workspace=graph_params.workspaces.get(num_tokens),
+                        out=[attn_output, softmax_lse],
+                    )
+                    torch.npu.graph_task_update_end(update_stream)
+                    event.record(update_stream)
+                    continue
 
                 seq_lens_list = attn_metadata_current[key].decode.seq_lens_list
                 if speculative_config and speculative_config.use_eagle() and not _EXTRA_CTX.is_draft_model:
@@ -1719,6 +1805,139 @@ class AscendMLAImpl(MLAAttentionImpl):
         else:
             k_nope = k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
             k_pe = k_pe.view(-1, self.num_kv_heads, block_size, self.qk_rope_head_dim)
+
+        # Packed k x (1+budget) tree verification. The FIA mask encodes
+        # ancestor visibility rather than the packed token order.
+        tree_bsnd = None
+        if (
+            tree_spec_enabled()
+            and not _EXTRA_CTX.is_draft_model
+            and decode_meta.attn_mask is not None
+            and decode_meta.attn_mask.ndim == 4
+            and attn_metadata.num_decodes > 0
+            and decode_meta.block_table is not None
+        ):
+            bsnd = tree_fia_bsnd_shape(num_tokens)
+            if bsnd is not None and bsnd[0] == attn_metadata.num_decodes:
+                tree_bsnd = bsnd
+
+        if (
+            tree_bsnd is None
+            and tree_spec_enabled()
+            and not _EXTRA_CTX.is_draft_model
+            and attn_metadata.num_decodes > 0
+            and decode_meta.attn_mask is not None
+            and decode_meta.attn_mask.ndim == 4
+            and int(get_ascend_config().tree_spec_config.topk or 0) > 1
+        ):
+            raise RuntimeError(
+                "Tree verification produced an unsupported packed query shape: "
+                f"num_tokens={num_tokens}, num_decodes={attn_metadata.num_decodes}"
+            )
+
+        if tree_bsnd is not None:
+            k, q_len = tree_bsnd
+            logger.info_once(
+                "MLA target tree verification active: num_tokens=%d "
+                "num_reqs=%d q_len=%d mask=%s",
+                num_tokens,
+                k,
+                q_len,
+                tuple(decode_meta.attn_mask.shape),
+            )
+            fia_q_nope = q_nope[: k * q_len].view(k, q_len, self.num_heads, -1).contiguous()
+            fia_q_pe = q_pe[: k * q_len].view(k, q_len, self.num_heads, -1)
+            if self.head_padding > 0:
+                fia_q_pe = F.pad(fia_q_pe, (0, 0, 0, self.head_padding), "constant", 0)
+                fia_q_nope = F.pad(fia_q_nope, (0, 0, 0, self.head_padding), "constant", 0)
+            bt = decode_meta.block_table[:k]
+            attn_mask = AttentionMaskBuilder(decode_meta.attn_mask.device).as_bsnd_fia_mask(
+                decode_meta.attn_mask, k, q_len
+            )
+            common_kwargs = {
+                "query_rope": fia_q_pe,
+                "key_rope": k_pe,
+                "num_query_heads": self.num_heads_padded,
+                "num_key_value_heads": self.num_kv_heads,
+                "input_layout": "BSND",
+                "atten_mask": attn_mask,
+                "sparse_mode": 0,
+                "softmax_scale": self.scale,
+                "block_table": bt,
+                "block_size": block_size,
+                "actual_seq_qlen": [q_len] * k,
+                "actual_seq_kvlen": decode_meta.seq_lens_list[:k],
+                "return_softmax_lse": False,
+            }
+            if _EXTRA_CTX.capturing:
+                graph_params = get_graph_params()
+                stream = torch_npu.npu.current_stream()
+                event = torch.npu.ExternalEvent()
+                event.wait(stream)
+                event.reset(stream)
+                graph_params.events[num_tokens].append(event)
+
+                attn_output = torch.empty(
+                    (k, q_len, self.num_heads_padded, self.kv_lora_rank),
+                    dtype=fia_q_nope.dtype,
+                    device=fia_q_nope.device,
+                )
+                softmax_lse = torch.empty(
+                    num_tokens,
+                    dtype=fia_q_nope.dtype,
+                    device=fia_q_nope.device,
+                )
+                workspace = graph_params.workspaces.get(num_tokens)
+                if workspace is None:
+                    workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
+                        fia_q_nope,
+                        k_nope,
+                        k_nope,
+                        **common_kwargs,
+                    )
+                    update_graph_params_workspaces(num_tokens, workspace)
+                attn_params = (
+                    weak_ref_tensors(fia_q_nope),
+                    weak_ref_tensors(k_nope),
+                    weak_ref_tensors(fia_q_pe),
+                    weak_ref_tensors(k_pe),
+                    self.num_heads_padded,
+                    self.num_kv_heads,
+                    "BSND",
+                    weak_ref_tensors(attn_mask),
+                    0,
+                    self.scale,
+                    weak_ref_tensors(bt),
+                    block_size,
+                    decode_meta.seq_lens_list[:k],
+                    [q_len] * k,
+                    weak_ref_tensors(attn_output),
+                    weak_ref_tensors(softmax_lse),
+                    None,
+                    None,
+                    1,
+                    None,
+                    tree_bsnd,
+                )
+                graph_params.attn_params[num_tokens].append(attn_params)
+                torch.npu.graph_task_group_begin(stream)
+                torch_npu.npu_fused_infer_attention_score_v2.out(
+                    fia_q_nope,
+                    k_nope,
+                    k_nope,
+                    **common_kwargs,
+                    workspace=workspace,
+                    out=[attn_output, softmax_lse],
+                )
+                handle = torch.npu.graph_task_group_end(stream)
+                graph_params.handles[num_tokens].append(handle)
+            else:
+                attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                    fia_q_nope, k_nope, k_nope, **common_kwargs
+                )
+            if self.head_padding > 0:
+                attn_output = attn_output[..., : self.num_heads, :].contiguous()
+            return self._v_up_proj_batch_major(attn_output)
 
         attn_output_shape: tuple | None = None
         if (
