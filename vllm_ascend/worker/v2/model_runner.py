@@ -147,6 +147,15 @@ class NPUModelRunner(GPUModelRunner):
             device="cpu",
             pin_memory=True,
         )
+        # TreeDSpark defers the rejected-token D2H off the metadata-build
+        # critical path. The copy shares the exact num_computed_tokens stream
+        # and event above, so no additional device synchronization is added.
+        self.num_rejected_tokens_cpu = torch.empty(
+            self.max_num_reqs,
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        )
 
         # Qwen3 packed tree and DSV4 topk>1 are ``1+budget``. DSV4 topk=1
         # is ``1+spec``. Path TND may emit more tokens later; MC2 dummy
@@ -164,6 +173,13 @@ class NPUModelRunner(GPUModelRunner):
         set_mc2_tokens_capacity(vllm_config, self.max_num_reqs, self.decode_query_len)
         set_mc2_mask(vllm_config, self.device)
 
+    def _get_decode_query_len(self) -> int:
+        if dflash_tree_spec_enabled(self.vllm_config):
+            qlen = tree_target_query_len(self.vllm_config)
+            if qlen is not None:
+                return qlen
+        return super()._get_decode_query_len()
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with graph_manager_wrapper(self):
             super().initialize_kv_cache(kv_cache_config)
@@ -180,6 +196,11 @@ class NPUModelRunner(GPUModelRunner):
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         super().load_model(load_dummy_weights, *args, **kwargs)
+        if self.sampler is not None and self.speculator is not None:
+            self.speculator.sampler = self.sampler
+        if self.speculator is not None:
+            self.speculator.num_rejected_tokens_cpu = self.num_rejected_tokens_cpu
+            self.speculator.num_rejected_tokens_event = self.num_computed_tokens_event
         if dflash_tree_spec_enabled(self.vllm_config) and isinstance(
             self.speculator, AscendTreeSpeculator
         ):
@@ -528,7 +549,7 @@ class NPUModelRunner(GPUModelRunner):
             num_rejected,
         )
 
-        self._copy_num_computed_tokens_to_cpu()
+        self._copy_num_computed_tokens_to_cpu(num_rejected)
 
     def postprocess_sampled(
         self,
@@ -557,9 +578,9 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc,
         )
 
-        self._copy_num_computed_tokens_to_cpu()
+        self._copy_num_computed_tokens_to_cpu(num_rejected)
 
-    def _copy_num_computed_tokens_to_cpu(self):
+    def _copy_num_computed_tokens_to_cpu(self, num_rejected=None):
         # npu attention backend still need to use seq_lens_cpu,
         # we need to copy num_computed_tokens back to cpu.
         default_stream = torch.cuda.current_stream()
@@ -571,6 +592,13 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
                 non_blocking=True,
             )
+            if num_rejected is not None:
+                num_rejected = num_rejected.reshape(-1)
+                n = num_rejected.numel()
+                self.num_rejected_tokens_cpu[:n].copy_(
+                    num_rejected,
+                    non_blocking=True,
+                )
             self.num_computed_tokens_event.record()
 
     def _update_seq_lens_cpu(
@@ -666,3 +694,4 @@ def graph_manager_wrapper(model_runner):
         yield
     finally:
         vllm_model_runner.ModelCudaGraphManager = original_graph_manager
+

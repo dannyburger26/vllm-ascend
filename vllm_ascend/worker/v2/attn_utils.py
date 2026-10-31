@@ -121,6 +121,10 @@ def build_attn_metadata(
     tree_visibility: torch.Tensor | None = None,
     slot_positions: torch.Tensor | None = None,
     is_prefilling: torch.Tensor | None = None,
+    parallel_draft_seq_lens_cpu: torch.Tensor | None = None,
+    parallel_draft_num_reject_cpu: torch.Tensor | None = None,
+    parallel_draft_num_reject_event: Any | None = None,
+    parallel_draft_num_reject_num_reqs: int = 0,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # TODO(Ronald1995): optimize AscendCommonAttentionMetadata.
@@ -177,6 +181,10 @@ def build_attn_metadata(
             slot_positions=slot_positions,
             for_cudagraph_capture=for_cudagraph_capture,
             is_prefilling=is_prefilling,
+            parallel_draft_seq_lens_cpu=parallel_draft_seq_lens_cpu,
+            parallel_draft_num_reject_cpu=parallel_draft_num_reject_cpu,
+            parallel_draft_num_reject_event=parallel_draft_num_reject_event,
+            parallel_draft_num_reject_num_reqs=parallel_draft_num_reject_num_reqs,
             **common_attn_metadata_extra_kwargs,
         )
 
@@ -544,11 +552,18 @@ _BUILD_ATTN_METADATA_MODULE = vllm.v1.worker.gpu.spec_decode.speculator
 
 
 @contextmanager
-def build_attn_metadata_wrapper():
+def build_attn_metadata_wrapper(extra_kwargs: dict[str, Any] | None = None):
     """Context manager to override attention metadata building for Ascend NPUs."""
     original_func = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
+
+    def _build_attn_metadata(*args, **kwargs):
+        if extra_kwargs and not args:
+            kwargs = {**extra_kwargs, **kwargs}
+        return build_attn_metadata(*args, **kwargs)
+
     try:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = _build_attn_metadata
         yield
     finally:
         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = original_func
+

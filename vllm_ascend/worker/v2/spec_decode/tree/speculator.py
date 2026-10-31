@@ -29,6 +29,20 @@ from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout, finalize_t
 
 logger = init_logger("vllm." + __name__)
 
+_DENSE_TREE_GRAPH_MAX_REQS = 32
+
+
+def _tree_temperature_requires_greedy(sampler, idx_mapping_np) -> bool | None:
+    sampling_states = getattr(sampler, "sampling_states", None)
+    temperature_np = getattr(
+        getattr(sampling_states, "temperature", None),
+        "np",
+        None,
+    )
+    if temperature_np is None:
+        return None
+    return bool(np.any(temperature_np[idx_mapping_np] > 1e-5))
+
 
 def _hf_dflash_config(hf_config) -> dict:
     raw = getattr(hf_config, "dflash_config", None)
@@ -146,6 +160,12 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self._debug_build_calls = 0
         self._debug_reference_builds = 0
         self._debug_context_calls = 0
+        self._draft_metadata_deferred_active = False
+        self._draft_seq_lens_cpu = torch.empty(
+            self.max_num_reqs,
+            dtype=torch.int32,
+            device="cpu",
+        )
         self.tree_kv_compact = None
         dflash_cfg = _hf_dflash_config(draft_hf)
         self._domino_shift_label = (
@@ -309,6 +329,45 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
     def packed_dsv4_verify(self) -> bool:
         """Packed ori + skip-C4 target verify (DSV4 DSpark, topk>1)."""
         return self._dsv4_dspark_draft and self.topk > 1
+
+    def _draft_metadata_kwargs(self) -> dict[str, Any]:
+        """Publish optimistic CPU lengths and a deferred reject correction.
+
+        The draft ``seq_lens`` tensor is produced on device after target
+        rejection. Building FIA metadata must not synchronously copy it back:
+        doing so waits for the entire queued target verify. Instead, derive the
+        pre-rejection KV lengths from the exact worker-side CPU mirror, then
+        subtract ``num_rejected`` once when the graph parameters are updated.
+        """
+        if (
+            self._dsv4_dspark_draft
+            or not self._draft_metadata_deferred_active
+        ):
+            return {}
+
+        input_batch = getattr(self, "input_batch", None)
+        upper = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        reject_cpu = getattr(self, "num_rejected_tokens_cpu", None)
+        reject_event = getattr(self, "num_rejected_tokens_event", None)
+        if upper is None or reject_cpu is None or reject_event is None:
+            return {}
+
+        # ``seq_lens_cpu_upper_bound`` is built from the exact worker-side
+        # num_computed_tokens mirror plus this target step's tree query width.
+        # Add the draft query block now; the first FIA consumer subtracts the
+        # exact rejected count before updating graph task parameters.
+        optimistic = self._draft_seq_lens_cpu
+        optimistic.zero_()
+        num_reqs = min(int(input_batch.num_reqs), optimistic.numel(), upper.numel())
+        optimistic[:num_reqs].copy_(upper[:num_reqs])
+        optimistic[:num_reqs].add_(int(self.num_query_per_req))
+        return {
+            "seq_lens_np": optimistic.numpy(),
+            "parallel_draft_seq_lens_cpu": optimistic,
+            "parallel_draft_num_reject_cpu": reject_cpu,
+            "parallel_draft_num_reject_event": reject_event,
+            "parallel_draft_num_reject_num_reqs": num_reqs,
+        }
 
     def load_draft_model(
         self,
@@ -813,9 +872,16 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
             clear_tree_chain_layout,
         )
 
+        self._draft_metadata_deferred_active = not dummy_run and self.topk > 1
         if not dummy_run and self.topk > 1:
-            request_temperatures = temperature[: input_batch.num_reqs]
-            if bool(torch.any(request_temperatures > 1e-5).item()):
+            non_greedy = _tree_temperature_requires_greedy(
+                getattr(self, "sampler", None),
+                input_batch.idx_mapping_np,
+            )
+            if non_greedy is None:
+                request_temperatures = temperature[: input_batch.num_reqs]
+                non_greedy = bool(torch.any(request_temperatures > 1e-5).item())
+            if non_greedy:
                 raise ValueError(
                     "TreeSpark/tree DSpark requires greedy sampling "
                     "(temperature=0); use tree_spec_config.topk=1 for sampling."
@@ -861,6 +927,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     input_batch.query_start_loc,
                     num_sampled,
                     num_rejected,
+                    query_len=int(input_batch.num_scheduled_tokens.max()),
                 )
             self._tree_finalized = False
             # DSV4's HC inputs need width alignment. Qwen's combine_hidden_states
@@ -954,6 +1021,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     return tokens[:input_batch.num_reqs, :self.num_speculative_steps]
             return tokens
         finally:
+            self._draft_metadata_deferred_active = False
             self._dsv4_chunk_prefix_len = None
 
     def _prepare_rejected_context_positions(
@@ -962,6 +1030,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         query_start_loc: torch.Tensor,
         num_sampled: torch.Tensor,
         num_rejected: torch.Tensor,
+        query_len: int,
     ) -> None:
         """Move rejected packed-tree rows onto unique unused scratch slots.
 
@@ -973,40 +1042,47 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         positions are outside the draft attention sequence length.
         """
         num_reqs = num_sampled.shape[0]
-        qsl = query_start_loc[: num_reqs + 1].detach().cpu().tolist()
-        sampled = num_sampled[:num_reqs].detach().cpu().tolist()
-        rejected = num_rejected[:num_reqs].detach().cpu().tolist()
-        for req in range(num_reqs):
-            start, end = int(qsl[req]), int(qsl[req + 1])
-            if not (0 <= start <= end <= positions.numel()):
-                raise RuntimeError(
-                    "Rejected context rows exceed the target query buffer"
-                )
-            valid_end = start + int(sampled[req])
-            if valid_end <= start or valid_end >= end:
-                continue
-            destination = torch.arange(
-                valid_end, end, dtype=torch.long, device=positions.device
-            )
-            offset = torch.arange(
-                1,
-                destination.numel() + 1,
-                dtype=positions.dtype,
-                device=positions.device,
-            )
-            positions[destination] = positions[valid_end - 1] + offset
+        starts = query_start_loc[:num_reqs].to(dtype=torch.long)
+        ends = query_start_loc[1 : num_reqs + 1].to(dtype=torch.long)
+        valid_ends = starts + num_sampled[:num_reqs].to(dtype=torch.long)
+        token_offsets = torch.arange(
+            query_len,
+            dtype=torch.long,
+            device=positions.device,
+        )
+        token_indices = starts.unsqueeze(1) + token_offsets.unsqueeze(0)
+        rejected = (
+            (num_sampled[:num_reqs] > 0).unsqueeze(1)
+            & (token_indices >= valid_ends.unsqueeze(1))
+            & (token_indices < ends.unsqueeze(1))
+        )
+        source_indices = (valid_ends - 1).clamp(min=0)
+        updated_positions = (
+            positions[source_indices].unsqueeze(1)
+            + (token_indices - valid_ends.unsqueeze(1) + 1)
+        )
+        positions.index_copy_(
+            0,
+            token_indices.reshape(-1),
+            torch.where(
+                rejected,
+                updated_positions,
+                positions[token_indices],
+            ).reshape(-1),
+        )
 
         if tree_debug_enabled():
             self._debug_context_calls += 1
             if should_log_tree_debug(self._debug_context_calls):
+                qsl = query_start_loc[: num_reqs + 1].detach().cpu().tolist()
                 log_tree_debug(
                     "[TREEDSPARK][context-kv] call=%d reqs=%d sampled=%s "
                     "rejected=%s rejected_rows_scratch=True "
                     "first_positions=%s",
                     self._debug_context_calls,
                     num_reqs,
-                    sampled,
-                    rejected,
+                    num_sampled[:num_reqs].detach().cpu().tolist(),
+                    num_rejected[:num_reqs].detach().cpu().tolist(),
                     positions[: min(int(qsl[-1]), 12)].detach().cpu().tolist(),
                 )
 
@@ -1042,6 +1118,8 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     n = desc.num_tokens // qlen
                 if n:
                     seen.add(int(n))
+        if self.max_num_reqs <= _DENSE_TREE_GRAPH_MAX_REQS:
+            seen.update(range(1, int(self.max_num_reqs) + 1))
         return sorted(seen)
 
     def _run_tree_finalize(self, num_reqs: int, *, graph_safe: bool) -> None:

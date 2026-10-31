@@ -209,6 +209,12 @@ class AscendMetadata:
     model_runner_type: str = ""
     # prefill reshape_and_cache event
     reshape_cache_event: torch.npu.Event = None
+    # Deferred parallel-draft rejection correction for eager FIA fallback.
+    # FULL graph updates consume the exact device ``seq_lens`` directly.
+    pending_reject_cpu: torch.Tensor | None = None
+    pending_reject_event: Any | None = None
+    pending_reject_num_reqs: int = 0
+    reject_finalized: bool = False
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -368,7 +374,14 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         num_input_tokens = common_attn_metadata.num_input_tokens
         if actual_seq_lengths_q and num_input_tokens > actual_seq_lengths_q[-1]:
             actual_seq_lengths_q = actual_seq_lengths_q + [num_input_tokens]
-        seq_lens_list = seq_lens.tolist()
+        if common_attn_metadata.parallel_draft_seq_lens_cpu is not None:
+            # Draft seq_lens is produced on device after target rejection.
+            # Do not synchronize here. The host list is the optimistic value;
+            # FULL graph FIA task updates bind the exact device ``seq_lens``.
+            # Eager fallback applies the reject correction before FIA launch.
+            seq_lens_list = seq_lens_host.tolist()
+        else:
+            seq_lens_list = seq_lens.tolist()
         # flashcomm1/SP (or cudagraph) padding makes the model runner insert a
         # dummy padding request into query_start_loc to satisfy the FIA TND-layout
         # constraint (sum of q lengths == hidden_states.shape[0]), bumping the
@@ -428,6 +441,9 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             num_decodes=num_decodes,
             causal=common_attn_metadata.causal,
             model_runner_type=self.model_config.runner_type,
+            pending_reject_cpu=common_attn_metadata.parallel_draft_num_reject_cpu,
+            pending_reject_event=common_attn_metadata.parallel_draft_num_reject_event,
+            pending_reject_num_reqs=common_attn_metadata.parallel_draft_num_reject_num_reqs,
             **backend_metadata,
         )
         return attn_metadata
@@ -511,6 +527,23 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return self.kv_sharing_target_layer_name or layer_name
 
     @staticmethod
+    def _finalize_pending_draft_seq_lens(metadata: AscendMetadata) -> None:
+        """Apply the exact post-rejection correction exactly once."""
+        if metadata.pending_reject_event is None or metadata.reject_finalized:
+            return
+
+        metadata.pending_reject_event.synchronize()
+        n = min(
+            int(metadata.pending_reject_num_reqs),
+            len(metadata.seq_lens_list),
+            int(metadata.pending_reject_cpu.numel()),
+        )
+        reject = metadata.pending_reject_cpu[:n].tolist()
+        for i in range(n):
+            metadata.seq_lens_list[i] = int(metadata.seq_lens_list[i]) - int(reject[i])
+        metadata.reject_finalized = True
+
+    @staticmethod
     def update_graph_params(
         update_stream,
         forward_context,
@@ -519,6 +552,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         speculative_config=None,
         draft_attn_metadatas=None,
     ):
+        if _EXTRA_CTX.is_draft_model and draft_attn_metadatas:
+            for per_step_metadata in draft_attn_metadatas:
+                for metadata in per_step_metadata.values():
+                    AscendAttentionBackendImpl._finalize_pending_draft_seq_lens(
+                        metadata
+                    )
+
         use_layer_aware_replay = needs_layer_aware_fia_graph_replay()
         if using_paged_attention(num_tokens, vllm_config):
             # Paged Attention update logic
@@ -1291,6 +1331,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
         attn_metadata: AscendMetadata,
         output: torch.Tensor,
     ) -> torch.Tensor:
+        # NOTE: The current torch_npu FIA V2 workspace query and op both
+        # Host-densify device ``actual_seq_kvlen`` for this capture path.
+        # Draft model capture must therefore stay on the host seq-lens V1 path
+        # until CANN supports device sequence lengths during graph capture.
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(key, value, attn_metadata)
         actual_seq_lengths_kv = attn_metadata.seq_lens
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
@@ -1562,6 +1606,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             output[:num_tokens] = attn_output[:num_tokens]
             return output
         passed_value = value
+        AscendAttentionBackendImpl._finalize_pending_draft_seq_lens(attn_metadata)
         key, value, block_size, block_table, actual_seq_lengths_kv = self._get_fia_params(
             key, value, attn_metadata, kv_cache
         )
@@ -2549,3 +2594,4 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
 
             notify_kv_cache_written()
         return query, key, value, output
+
