@@ -11,11 +11,12 @@ from vllm_ascend.worker.v2.spec_decode.tree.layout import (
     finalize_tree_layout_from_state,
 )
 
-SUPPORTED_TREE_METHODS: tuple[str, ...] = ("beam", "prefix")
+SUPPORTED_TREE_METHODS: tuple[str, ...] = ("beam", "best_first", "prefix")
 
 # tree_spec_config.method -> required speculative draft backend
 METHOD_REQUIRED_BACKEND: dict[str, str] = {
     "beam": "dspark",
+    "best_first": "dspark",
     "prefix": "dflash",
 }
 
@@ -340,6 +341,10 @@ def create_tree_builder(
         from vllm_ascend.worker.v2.spec_decode.tree.beam import BeamTreeBuilder
 
         return BeamTreeBuilder(budget, topk, draft_model=draft_model)
+    if method == "best_first":
+        from vllm_ascend.worker.v2.spec_decode.tree.best_first import BestFirstTreeBuilder
+
+        return BestFirstTreeBuilder(budget, topk, draft_model=draft_model)
     if method == "prefix":
         from vllm_ascend.worker.v2.spec_decode.tree.prefix import PrefixTreeBuilder
 

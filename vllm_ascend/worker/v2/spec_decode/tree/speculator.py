@@ -556,7 +556,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
 
         model = self.model
         draft_model = None
-        if self.method == "beam":
+        if self.method in ("beam", "best_first"):
             draft_model = model
         if (
             self.method == "prefix"

@@ -984,7 +984,7 @@ class TreeSpecConfig:
     Triton is available; set False to force torch fallbacks.
     """
 
-    SUPPORTED_METHODS: tuple[str, ...] = ("beam", "prefix")
+    SUPPORTED_METHODS: tuple[str, ...] = ("beam", "best_first", "prefix")
     PREFIX_PARAM_KEYS: frozenset[str] = frozenset({"candidate_size"})
 
     def __init__(self, tree_spec_config: dict | None = None):
