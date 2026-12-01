@@ -233,6 +233,8 @@ def _probabilistic_rejection_kernel(
     seed_ptr,
     # [num_logits]
     pos_ptr,
+    # [num_logits] precomputed torch.argmax (bypass buggy block reduction)
+    greedy_argmax_ptr,
     vocab_num_blocks,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
@@ -255,19 +257,9 @@ def _probabilistic_rejection_kernel(
             draft_sampled = tl.load(draft_sampled_ptr + logit_idx + 1)
             if temp == 0.0:
                 # Greedy sampling. Accept IFF draft matches target argmax.
-                # NOTE: Target argmax is stored directly so that resampling
-                # can be skipped upon rejection.
-                target_blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
-                target_blocks_mask = target_blocks < vocab_num_blocks
-                target_local_max = tl.load(
-                    target_local_max_ptr + logit_idx * target_local_max_stride + target_blocks,
-                    mask=target_blocks_mask,
-                    other=float("-inf"),
-                )
-                max_target_block_idx = tl.argmax(target_local_max, axis=0)
-                target_argmax = tl.load(
-                    target_local_argmax_ptr + logit_idx * target_local_argmax_stride + max_target_block_idx
-                )
+                # Bypass the block max-with-index reduction (buggy on Triton
+                # Ascend): use the precomputed torch.argmax directly.
+                target_argmax = tl.load(greedy_argmax_ptr + logit_idx)
                 accepted &= target_argmax == draft_sampled
                 tl.store(sampled_ptr + req_idx * sampled_stride + i, target_argmax)
             else:
@@ -408,6 +400,8 @@ def rejection_sample(
     num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
     target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
+    # Precomputed greedy argmax: bypass the buggy block max-with-index reduction.
+    greedy_argmax = target_logits.argmax(dim=-1).to(torch.int64)
     _probabilistic_rejection_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -435,6 +429,7 @@ def rejection_sample(
         temperature,
         seed,
         pos,
+        greedy_argmax,
         vocab_num_blocks,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
