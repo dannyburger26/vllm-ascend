@@ -229,3 +229,7 @@ csrc/third_party/
 .codegraph/
 
 .vllm_ascend/
+
+outputs/
+patch/
+patches/
