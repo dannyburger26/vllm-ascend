@@ -996,7 +996,7 @@ class TreeSpecConfig:
                 f"got {type(tree_spec_config).__name__}."
             )
         self.enabled = bool(tree_spec_config.get("enabled", False))
-        self.method = tree_spec_config.get("method")
+        self.method = tree_spec_config.get("method", "best_first")
         budget = tree_spec_config.get("budget")
         topk = tree_spec_config.get("topk")
         self.budget = int(budget) if budget is not None else None

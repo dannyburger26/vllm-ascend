@@ -9,14 +9,12 @@ chenaoxuan's register-resident best-first kernel. No per-pop D2H, no host loop.
 
 from __future__ import annotations
 
-import os
-
 import torch
 
 from vllm.distributed.parallel_state import get_tp_group
 from vllm_ascend.worker.v2.spec_decode.tree.builder import TreeBuilder
 
-CANDIDATE_SIZE = int(os.environ.get("CANDIDATE_SIZE", "256"))
+CANDIDATE_SIZE = 256
 
 
 def _gather_tp_weight(w: torch.Tensor, full_vocab: int | None) -> torch.Tensor:
