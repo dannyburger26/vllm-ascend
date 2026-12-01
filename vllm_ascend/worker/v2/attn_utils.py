@@ -125,12 +125,15 @@ def build_attn_metadata(
     # Draft-model metadata builders do not currently pass num_input_tokens.
     # Infer it from the already padded token count so TND FULL-graph metadata
     # covers the same query rows as the captured dummy batch.
-    if num_input_tokens <= 0:
-        num_input_tokens = num_tokens
-    query_start_loc_cpu = align_padded_query_start_loc(
-        query_start_loc_cpu,
-        num_input_tokens,
-    )
+    # Only tree spec (tree_visibility non-None) needs this padded alignment;
+    # plain linear dspark keeps its own uniform query layout untouched.
+    if tree_visibility is not None:
+        if num_input_tokens <= 0:
+            num_input_tokens = num_tokens
+        query_start_loc_cpu = align_padded_query_start_loc(
+            query_start_loc_cpu,
+            num_input_tokens,
+        )
 
     # seq_lens_np is used for ascend npus, it maybe None in spec_decode case,
     # we fill it with max_seq_len in case `attn_metadata_builder.build` raise
