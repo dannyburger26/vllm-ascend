@@ -40,10 +40,16 @@ def _update_dspark(config_dict: dict, pre_trained_config: dict) -> None:
         "target_layer_ids": [i - 1 for i in aux_layer_ids],
     }
     pre_trained_config["sample_from_anchor"] = config_dict.get("sample_from_anchor", False)
-    # V2 DSpark chooses the query layout from this field. Preserve the legacy
-    # bonus-anchor default while allowing anchor-first checkpoints to opt out.
+    # V2 DSpark chooses the query layout from this field. ``dspark_bonus_anchor``
+    # is the INVERSE of ``sample_from_anchor``: anchor-first checkpoints
+    # (sample_from_anchor=true) must NOT use the bonus-anchor layout, otherwise
+    # the upstream DSparkSpeculator derives sample_from_anchor = not(bonus_anchor)
+    # = False and switches to 1+N slots, breaking the draft's query layout.
+    # Default to the inverse of sample_from_anchor, keeping the legacy
+    # bonus-anchor default only when sample_from_anchor is absent.
+    _sample_from_anchor = config_dict.get("sample_from_anchor", False)
     pre_trained_config["dspark_bonus_anchor"] = bool(
-        config_dict.get("dspark_bonus_anchor", True)
+        config_dict.get("dspark_bonus_anchor", not _sample_from_anchor)
     )
 
 
