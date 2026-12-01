@@ -7,7 +7,7 @@ from vllm.triton_utils import tl, triton
 def tree_attention_mask_kernel(
         mask_ptr,  # [R, 1, Q, Kv] int8
         visibility_ptr,  # [R, B, B] int8
-        prev_kv_ptr,  # [R] int32
+        seq_lens_ptr,  # [R] int32 (device); prev_kv = seq_lens - query_len fused in-kernel
         num_mask,
         query_len,
         kv_len,
@@ -34,7 +34,10 @@ def tree_attention_mask_kernel(
     if req >= num_mask:
         return
 
-    prev = tl.load(prev_kv_ptr + req)
+    # prev_kv = seq_lens - query_len (was computed in Python, causing a CPU->NPU H2D
+    # stall). Now read the device seq_lens and subtract in-kernel, eliminating that
+    # host<->device round-trip.
+    prev = tl.load(seq_lens_ptr + req) - query_len
 
     q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)  # [BQ]
     k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)  # [BK]
@@ -85,18 +88,18 @@ def _cdiv(a: int, b: int) -> int:
 def fill_tree_attention_mask_triton(
         attn_mask,
         tree_visibility,
-        prev_kv_lens,
+        seq_lens,
 ) -> None:
     import torch
 
-    num_mask = prev_kv_lens.shape[0]
+    num_mask = seq_lens.shape[0]
     max_nodes = tree_visibility.shape[-1]
     query_len = attn_mask.shape[2]
     kv_len = attn_mask.shape[3]
     # Bool view must share storage with attn_mask (in-place FIA mask).
     mask_i8 = attn_mask.view(torch.int8)
     vis_i8 = tree_visibility.to(torch.int8).contiguous()
-    prev = prev_kv_lens.to(torch.int32).contiguous()
+    seq = seq_lens.to(torch.int32).contiguous()
 
     # Tile the (Q, Kv) plane. query_len is ~max_nodes+1 (typically 64-ish) so a
     # single 64-wide Q block covers it; kv_len is align_up(...,128) so 128-wide
@@ -111,7 +114,7 @@ def fill_tree_attention_mask_triton(
     tree_attention_mask_kernel[grid](
         mask_i8,
         vis_i8,
-        prev,
+        seq,
         num_mask,
         query_len,
         kv_len,
