@@ -70,22 +70,72 @@ def _get_dspark_num_mtp_layers(config: PretrainedConfig) -> int:
 class DSparkMarkovHead(nn.Module):
     def __init__(self, config: PretrainedConfig, prefix: str) -> None:
         super().__init__()
-        # Markov decoding runs serially for every draft position. Keep both
-        # low-rank weights replicated so each step remains communication-free.
-        self.markov_w1 = nn.Embedding(config.vocab_size, config.dspark_markov_rank)
-        self.markov_w2 = ReplicatedLinear(
-            config.dspark_markov_rank,
-            config.vocab_size,
-            bias=False,
-            return_bias=False,
-            prefix=f"{prefix}.markov_w2",
+        self.head_type = (
+            getattr(config, "dspark_markov_head_type", None)
+            or getattr(config, "markov_head_type", None)
+            or "vanilla"
         )
+        self.markov_rank = config.dspark_markov_rank
+        self.markov_w1 = nn.Embedding(config.vocab_size, self.markov_rank)
+        if self.head_type == "domino":
+            # Domino-style causal head (GRU prefix state + low-rank logit
+            # correction). GRU is written by hand to avoid NPU's unsupported
+            # DynamicGRUV2 op. Weight names mirror the training-side MarkovHead.
+            self.gru_hidden = int(getattr(config, "dspark_gru_hidden", 1024))
+            corr_rank = int(getattr(config, "dspark_corr_rank", 256))
+            self.gru_ih = nn.Linear(self.markov_rank, 3 * self.gru_hidden)
+            self.gru_hh = nn.Linear(self.gru_hidden, 3 * self.gru_hidden)
+            self.corr_w1 = nn.Linear(config.hidden_size + self.gru_hidden, corr_rank)
+            self.corr_w2 = ReplicatedLinear(
+                corr_rank,
+                config.vocab_size,
+                bias=False,
+                return_bias=False,
+                prefix=f"{prefix}.corr_w2",
+            )
+        else:
+            # Markov decoding runs serially for every draft position. Keep both
+            # low-rank weights replicated so each step remains communication-free.
+            self.markov_w2 = ReplicatedLinear(
+                self.markov_rank,
+                config.vocab_size,
+                bias=False,
+                return_bias=False,
+                prefix=f"{prefix}.markov_w2",
+            )
 
     def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids)
 
     def bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.markov_w2(markov_embed)
+
+    def domino_step(
+        self,
+        hidden_states: torch.Tensor,  # [..., hidden]
+        prev_emb: torch.Tensor,  # [..., markov_rank]
+        state: torch.Tensor | None = None,  # [..., gru_hidden]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One Domino GRU step: update the prefix state and emit a logit bias.
+
+        Returns ``(bias, next_state)`` where ``bias`` is a full-vocab logit
+        correction (``corr_w2``) and ``next_state`` is the advanced GRU state.
+        ``hidden_states`` is the position's backbone hidden and ``prev_emb`` the
+        previous draft-token embedding.
+        """
+        if state is None:
+            state = prev_emb.new_zeros(*prev_emb.shape[:-1], self.gru_hidden)
+        gi = self.gru_ih(prev_emb)  # [..., 3*gru_hidden]
+        gh = self.gru_hh(state)  # [..., 3*gru_hidden]
+        gi_r, gi_z, gi_n = gi.chunk(3, dim=-1)
+        gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
+        r = torch.sigmoid(gi_r + gh_r)
+        z = torch.sigmoid(gi_z + gh_z)
+        n = torch.tanh(gi_n + r * gh_n)
+        next_state = (1.0 - z) * n + z * state
+        cat = torch.cat([hidden_states.to(next_state.dtype), next_state], dim=-1)
+        bias = self.corr_w2(torch.nn.functional.silu(self.corr_w1(cat)))
+        return bias, next_state
 
 
 class DeepseekV4DSparkModel(nn.Module):
@@ -244,6 +294,30 @@ class DeepseekV4DSparkModel(nn.Module):
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.markov_head.bias(markov_embed)
+
+    def markov_init_state(self, num_reqs: int) -> torch.Tensor | None:
+        """Return the initial Domino GRU state, or None for vanilla Markov."""
+        head = self.markov_head
+        if getattr(head, "head_type", "vanilla") != "domino":
+            return None
+        return torch.zeros(
+            num_reqs,
+            head.gru_hidden,
+            dtype=head.markov_w1.weight.dtype,
+            device=head.markov_w1.weight.device,
+        )
+
+    def markov_step(
+        self,
+        state: torch.Tensor,
+        token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One Domino GRU step: return ``(next_state, bias)`` (beam contract)."""
+        head = self.markov_head
+        prev_emb = head.embed(token_ids)
+        bias, next_state = head.domino_step(hidden_states, prev_emb, state)
+        return next_state, bias
 
     def compute_logits(
         self,
