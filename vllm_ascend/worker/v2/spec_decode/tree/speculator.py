@@ -1242,8 +1242,14 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
 
         # Match the actual request count, independently of the padded batch
         # used by the draft-forward graph. Uncaptured sizes use eager build.
+        # Calibration dumping needs the builder's inputs in Python, so it also
+        # takes the eager path: a replayed graph never re-enters ``build()``.
+        from vllm_ascend.worker.v2.spec_decode.tree.calib_dump import (
+            calib_dump_enabled,
+        )
+
         graph = self._tree_graphs.get(num_reqs)
-        if graph is not None:
+        if graph is not None and not calib_dump_enabled():
             graph.replay()
             self.tree = self._load_layout_from_buffers(num_reqs)
         else:
