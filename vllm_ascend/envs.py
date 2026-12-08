@@ -114,6 +114,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_TREE_DEBUG": lambda: bool(
         int(os.getenv("VLLM_ASCEND_TREE_DEBUG", "0"))
     ),
+    # Directory for tree-calibration dumps (candidate lattice, built tree, target
+    # argmax, accepted path). Empty string disables dumping. Dumping adds one
+    # device-to-host copy per step, so use it only on short diagnostic runs.
+    "VLLM_ASCEND_TREE_CALIB_DUMP": lambda: os.getenv("VLLM_ASCEND_TREE_CALIB_DUMP", ""),
+    # Maximum number of decode steps to dump. 0 means unlimited.
+    "VLLM_ASCEND_TREE_CALIB_MAX_STEPS": lambda: int(
+        os.getenv("VLLM_ASCEND_TREE_CALIB_MAX_STEPS", "0")
+    ),
 }
 
 # end-env-vars-definition

@@ -338,6 +338,19 @@ class TreeRejectionSampler(RejectionSampler):
                 sampled_token_ids=sampled_buf,
             )
         num_sampled = (sampled != _PAD_TOKEN_ID).sum(dim=-1).to(dtype=torch.int32)
+        from vllm_ascend.worker.v2.spec_decode.tree.calib_dump import (
+            calib_dump_enabled,
+            record_verify,
+        )
+
+        if calib_dump_enabled():
+            # Diagnostic only: recompute the per-node argmax so every candidate
+            # edge of every tree node can be labelled offline.
+            record_verify(
+                target_argmax=target_logits.argmax(dim=-1),
+                path_node_ids=path_node_ids,
+                num_sampled=num_sampled,
+            )
         if tree_debug_enabled():
             self._debug_verification_calls += 1
             if should_log_tree_debug(self._debug_verification_calls):

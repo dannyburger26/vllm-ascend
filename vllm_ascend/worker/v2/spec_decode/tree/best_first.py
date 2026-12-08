@@ -87,7 +87,7 @@ class BestFirstTreeBuilder(TreeBuilder):
         if self.draft_model is not None:
             candidate_ids = self.draft_model.map_draft_to_target(candidate_ids)
 
-        return build_dspark_tree(
+        layout = build_dspark_tree(
             candidate_ids,
             unary,
             root_token_ids,
@@ -95,3 +95,21 @@ class BestFirstTreeBuilder(TreeBuilder):
             self._markov_w2,
             out,
         )
+
+        if not graph_safe:
+            from vllm_ascend.worker.v2.spec_decode.tree.calib_dump import (
+                dump_markov_weights,
+                record_build,
+            )
+
+            dump_markov_weights(self._markov_w1, self._markov_w2)
+            record_build(
+                candidate_ids=candidate_ids,
+                unary_logits=unary,
+                root_token_ids=root_token_ids,
+                tree_tokens=layout.tokens,
+                tree_depths=layout.depths,
+                tree_parents=layout.parents,
+                tree_num_nodes=layout.num_nodes,
+            )
+        return layout
