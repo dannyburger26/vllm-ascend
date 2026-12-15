@@ -140,18 +140,24 @@ class DeepseekV4DSparkModel(nn.Module):
         )
         # DepthCal: per-slot log-scale coefficients of the DSpark mixture
         #   logits_i = exp(rho_i) * proposer_logits_i + exp(kappa_i) * markov_bias_i
-        # Zeros keep exp(.) == 1, i.e. the legacy "proposer + bias" behaviour, so
-        # checkpoints without DepthCal are unaffected. Registered on the same
-        # module as ``markov_head`` because the tree builder reads them from there.
-        if getattr(config, "enable_depth_calibration", False):
-            self.depth_rho = nn.Parameter(
-                torch.zeros(self.block_size, dtype=torch.float32),
-                requires_grad=False,
-            )
-            self.depth_kappa = nn.Parameter(
-                torch.zeros(self.block_size, dtype=torch.float32),
-                requires_grad=False,
-            )
+        #
+        # Registered unconditionally with zeros: exp(0) == 1 reproduces the legacy
+        # "proposer + bias" sum bit-for-bit, so checkpoints without DepthCal are
+        # unaffected, while a checkpoint that ships depth_rho/depth_kappa loads
+        # instead of failing. The flag cannot gate this: SpeculatorsConfig builds
+        # the draft hf_config from ``transformer_layer_config`` plus a fixed key
+        # list, which does not copy ``enable_depth_calibration``.
+        #
+        # Registered on the same module as ``markov_head`` because the tree
+        # builder reads them from there.
+        self.depth_rho = nn.Parameter(
+            torch.zeros(self.block_size, dtype=torch.float32),
+            requires_grad=False,
+        )
+        self.depth_kappa = nn.Parameter(
+            torch.zeros(self.block_size, dtype=torch.float32),
+            requires_grad=False,
+        )
         hc_dim = self.hc_mult * config.hidden_size
         self.hc_head_fn = nn.Parameter(
             torch.empty(self.hc_mult, hc_dim, dtype=torch.float32),
