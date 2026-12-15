@@ -138,6 +138,20 @@ class DeepseekV4DSparkModel(nn.Module):
             config,
             maybe_prefix(prefix, f"layers.{last_layer_idx}.markov_head"),
         )
+        # DepthCal: per-slot log-scale coefficients of the DSpark mixture
+        #   logits_i = exp(rho_i) * proposer_logits_i + exp(kappa_i) * markov_bias_i
+        # Zeros keep exp(.) == 1, i.e. the legacy "proposer + bias" behaviour, so
+        # checkpoints without DepthCal are unaffected. Registered on the same
+        # module as ``markov_head`` because the tree builder reads them from there.
+        if getattr(config, "enable_depth_calibration", False):
+            self.depth_rho = nn.Parameter(
+                torch.zeros(self.block_size, dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.depth_kappa = nn.Parameter(
+                torch.zeros(self.block_size, dtype=torch.float32),
+                requires_grad=False,
+            )
         hc_dim = self.hc_mult * config.hidden_size
         self.hc_head_fn = nn.Parameter(
             torch.empty(self.hc_mult, hc_dim, dtype=torch.float32),
@@ -449,6 +463,13 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts):
         return loaded_params
 
     def _remap_dspark_name(self, name: str) -> str | None:
+        # DepthCal coefficients live on the inner model, not on an MTP layer, so
+        # they must not fall through to the ``model.layers.{i}.*`` mapping below
+        # (that would raise KeyError) nor be dropped (that would silently keep
+        # the unweighted "proposer + bias" mixture).
+        for key in ("depth_rho", "depth_kappa"):
+            if name == key or name.endswith(f".{key}"):
+                return f"model.{key}"
         m = re.match(r"mtp\.(\d+)\.(.*)", name)
         if m is None:
             return None

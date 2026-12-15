@@ -39,14 +39,27 @@ class BestFirstTreeBuilder(TreeBuilder):
         self.candidate_size = candidate_size
         self._markov_w1 = None
         self._markov_w2 = None
+        self._depth_rho = None
+        self._depth_kappa = None
         if draft_model is not None:
+            inner = getattr(draft_model, "model", None)
             head = getattr(draft_model, "markov_head", None)
             if head is None:
-                head = getattr(getattr(draft_model, "model", None), "markov_head", None)
+                head = getattr(inner, "markov_head", None)
             if head is not None:
                 vocab = getattr(getattr(draft_model, "config", None), "vocab_size", None)
                 self._markov_w1 = _gather_tp_weight(head.markov_w1.weight, vocab)
                 self._markov_w2 = _gather_tp_weight(head.markov_w2.weight, vocab)
+            # DepthCal coefficients are optional; same lookup order as markov_head.
+            # Absent (enable_depth_calibration=false) keeps the legacy mixture.
+            depth_rho = getattr(draft_model, "depth_rho", None)
+            if depth_rho is None:
+                depth_rho = getattr(inner, "depth_rho", None)
+            depth_kappa = getattr(draft_model, "depth_kappa", None)
+            if depth_kappa is None:
+                depth_kappa = getattr(inner, "depth_kappa", None)
+            self._depth_rho = depth_rho
+            self._depth_kappa = depth_kappa
 
     def _beam_width(self, vocab: int) -> int:
         return min(self.topk, vocab)
@@ -94,4 +107,6 @@ class BestFirstTreeBuilder(TreeBuilder):
             self._markov_w1,
             self._markov_w2,
             out,
+            depth_rho=self._depth_rho,
+            depth_kappa=self._depth_kappa,
         )

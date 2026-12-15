@@ -146,7 +146,14 @@ def build_tree_from_sorted_child_scores(
 
 
 def build_dspark_tree(
-    candidate_ids, unary_logits, root_token_ids, markov_w1, markov_w2, layout
+    candidate_ids,
+    unary_logits,
+    root_token_ids,
+    markov_w1,
+    markov_w2,
+    layout,
+    depth_rho=None,
+    depth_kappa=None,
 ):
     """DSpark: fill each request's budget from a fixed top-C candidate lattice.
 
@@ -155,6 +162,11 @@ def build_dspark_tree(
     depth-0 candidate is ``root_token_ids``; deeper parents are the previous
     depth's candidates. ``markov_w1`` / ``markov_w2`` are the DSpark Markov head
     weights, both ``[vocab, rank]`` over the shared target vocabulary.
+
+    ``depth_rho`` / ``depth_kappa`` are the optional DepthCal coefficients
+    (``[block_size]``, slot ``i`` = depth ``i``); when given the mixture becomes
+    ``exp(rho_i) * proposer_logits_i + exp(kappa_i) * markov_bias_i`` instead of
+    the plain sum.
     """
     requests, depth, candidates = candidate_ids.shape
     parent_ids = torch.empty_like(candidate_ids)
@@ -168,7 +180,20 @@ def build_dspark_tree(
         parent_emb.reshape(requests * depth, candidates, rank),
         child_emb.reshape(requests * depth, candidates, rank).transpose(1, 2),
     ).reshape(requests, depth, candidates, candidates)  # [R, D, C, C]
-    scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    unary = unary_logits.float().unsqueeze(2)           # [R, D, 1, C]
+    corrections = corrections.float()
+    if depth_rho is not None and depth_kappa is not None:
+        if depth_rho.numel() < depth or depth_kappa.numel() < depth:
+            raise ValueError(
+                f"DepthCal has {depth_rho.numel()}/{depth_kappa.numel()} slots "
+                f"but the tree depth is {depth}"
+            )
+        slots = torch.arange(depth, device=unary.device)
+        rho = torch.exp(depth_rho.float().to(unary.device)[slots]).view(1, depth, 1, 1)
+        kappa = torch.exp(depth_kappa.float().to(unary.device)[slots]).view(1, depth, 1, 1)
+        scores = rho * unary + kappa * corrections
+    else:
+        scores = corrections + unary
 
     # At most B siblings per row can be selected. Sorting a whole lane bucket
     # shares the compiled kernel between budgets, including non-power-of-two B.
