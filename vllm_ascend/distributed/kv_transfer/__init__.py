@@ -99,6 +99,11 @@ def register_connector():
         "MooncakeSFACompatibleConnector",
     )
 
+    # vLLM main registers MooncakePullConnector (vllm/distributed/kv_transfer/
+    # kv_connector/factory.py). On Ascend it must be replaced with the NPU
+    # connector, so pop the upstream entry before registering ours.
+    if "MooncakePullConnector" in KVConnectorFactory._registry:
+        KVConnectorFactory._registry.pop("MooncakePullConnector")
     KVConnectorFactory.register_connector(
         "MooncakePullConnector",
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector",
