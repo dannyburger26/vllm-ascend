@@ -99,6 +99,7 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
 BOUNDED_REPLAY_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",  # this repository's registry key
+        "DeepseekV3ForCausalLM",  # dspark draft on V3 (deepseek_v32) target
         "DeepseekV41ForConditionalGeneration",  # the VL spelling
     }
 )
@@ -130,6 +131,8 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
     ``build_replay_swa_visible_lens`` in ``attention/dsa_v41.py`` for the read
     side and ``npu_sparse_flash_mla``'s band path for the clamp.
     """
+    import sys
+    print(f"[BR_DEBUG] architectures={getattr(getattr(vllm_config, 'model_config', None), 'architectures', 'N/A')} supports={supports_bounded_replay(getattr(vllm_config, 'model_config', None))} swa_bounded_replay={getattr(cache_config, 'swa_bounded_replay', 'N/A')}", file=sys.stderr, flush=True)
     if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
         # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4
         # tree's attention layer never reads the switch -- so a V4 model is

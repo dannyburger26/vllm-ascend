@@ -716,6 +716,7 @@ class AscendConfig:
             "torch_npu_profiler_with_stack": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
+            "tokenizer_cache_gb": 0,
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
@@ -888,6 +889,13 @@ class AscendConfig:
     torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    # Size of the renderer-side incremental (segment-level) tokenizer cache, in
+    # GiB, per API server process. 0 (the default) disables it. It only pays off
+    # at very high PrefixCache hit rates, where tokenization - still
+    # O(full prompt) on every turn - dominates the frontend cost. This sizes a
+    # host-memory LRU, so it never consumes NPU memory; with
+    # ``--api-server-count N`` the footprint is N times this value.
+    tokenizer_cache_gb: int = 0
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
     operator_timeout_ms: int = 0
@@ -940,6 +948,8 @@ class AscendConfig:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.tokenizer_cache_gb < 0:
+            raise ValueError(f"tokenizer_cache_gb must be >= 0; got {self.tokenizer_cache_gb}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
