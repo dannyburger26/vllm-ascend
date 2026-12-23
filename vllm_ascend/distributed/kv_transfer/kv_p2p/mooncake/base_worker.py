@@ -431,6 +431,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     def _get_shared_page_metadata(
         self,
         caches: tuple[torch.Tensor, ...],
+        pool_blocks: int | None = None,
     ) -> tuple[int, int, int, tuple[int, ...], int] | None:
         """Describe the enclosing span of one layer's page components.
 
@@ -453,7 +454,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
 
         num_tensor_blocks = next(iter(tensor_num_blocks))
         page_stride = next(iter(page_strides))
-        if num_tensor_blocks <= 0 or page_stride <= 0 or num_tensor_blocks % self.num_blocks:
+        if pool_blocks is not None and pool_blocks < 0:
+            return None
+        _pool_blocks = self.num_blocks if pool_blocks is None else pool_blocks
+        if num_tensor_blocks <= 0 or page_stride <= 0 or _pool_blocks <= 0 or num_tensor_blocks % _pool_blocks:
             return None
 
         page_base_addr = min(cache.data_ptr() for cache in caches)
@@ -485,7 +489,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             page_stride,
             block_len,
             tuple(selected_cache.shape[1:]),
-            num_tensor_blocks // self.num_blocks,
+            num_tensor_blocks // _pool_blocks,
         )
 
     @staticmethod
@@ -591,6 +595,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     ) -> None:
         """Register configured KV cache allocations and publish metadata."""
         self.num_blocks = self.kv_cache_config.num_blocks
+        # Private pools: a layer's tensor is sized by its own pool, which can
+        # exceed the global `num_blocks` (the smallest pool). Resolve it per
+        # layer so the geometry below is not derived from the global minimum.
+        self._layer_pool_blocks: dict[str, int] = {}
+        for _tensor in self.kv_cache_config.kv_cache_tensors:
+            _blocks = self.kv_cache_config.num_blocks_of(_tensor)
+            for _layer in _tensor.layers:
+                self._layer_pool_blocks[_layer] = _blocks
         logger.info("num_blocks: %s", self.num_blocks)
         self.kv_caches = kv_caches
         self._build_kv_cache_spec_mappings()
@@ -654,7 +666,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
-                    self._get_shared_page_metadata(caches)
+                    self._get_shared_page_metadata(
+                        caches, self._layer_pool_blocks.get(layer_name)
+                    )
                     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
@@ -689,7 +703,15 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        block_size_scales.append(tensor_num_blocks // self.num_blocks)
+                        _pool_blocks = self._layer_pool_blocks.get(
+                            layer_name, self.num_blocks
+                        )
+                        if _pool_blocks <= 0 or tensor_num_blocks % _pool_blocks:
+                            raise ValueError(
+                                f"Invalid block geometry for layer {layer_name!r}: "
+                                f"tensor_blocks={tensor_num_blocks}, pool_blocks={_pool_blocks}"
+                            )
+                        block_size_scales.append(tensor_num_blocks // _pool_blocks)
 
                 layer_names.append(layer_name)
                 layer_block_size = spec.block_size

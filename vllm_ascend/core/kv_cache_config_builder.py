@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
+from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
     deepseek_v4_pool_bytes_per_block,
@@ -103,6 +104,8 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
+
+logger = init_logger_ascend(__name__)
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -243,7 +246,27 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             for group in groups
         ]
 
-    def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
+    def get_kv_cache_config_from_groups(
+        self, vllm_config, kv_cache_groups, num_blocks, pool_num_blocks_list=None
+    ) -> KVCacheConfig:
+        if pool_num_blocks_list is not None:
+            # Private pools need the upstream disjoint-region geometry. The
+            # Ascend placements below all assume the shared-pool overlay, so
+            # they cannot express per-group regions; delegate to upstream and
+            # say so loudly. Use the Ascend logger factory: the Ascend logging
+            # framework monkey-patches ``vllm.logger.init_logger``.
+            logger.warning(
+                "Per-group KV pools active (%s): bypassing the Ascend cache "
+                "placements and using upstream disjoint-region geometry. If "
+                "this model's layout needs an Ascend placement, turn "
+                "VLLM_PER_GROUP_KV_POOLS off.",
+                pool_num_blocks_list,
+            )
+            config = super().get_kv_cache_config_from_groups(
+                vllm_config, kv_cache_groups, num_blocks, pool_num_blocks_list
+            )
+            config.kv_cache_groups = kv_cache_groups
+            return _attach_transfer_and_speculation_metadata(vllm_config, config)
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
             return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
