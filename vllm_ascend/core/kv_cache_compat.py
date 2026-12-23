@@ -14,6 +14,15 @@ from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.utils import vllm_version_is
 
+# vLLM main removed ``KVCacheGroup.distinct_specs``; Ascend planners still
+# consume it (kv_cache_config_builder, Mooncake/AscendStore connectors, xlite).
+# Restore the property so legacy group views work on both vLLM main and the
+# release lanes. Mirrors the removed upstream implementation.
+if not hasattr(kvi.KVCacheGroup, "distinct_specs"):
+    kvi.KVCacheGroup.distinct_specs = property(  # type: ignore[attr-defined]
+        lambda self: tuple(dict.fromkeys(self.kv_cache_specs.values()))
+    )
+
 if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec
     from vllm.v1.kv_cache_interface import (

@@ -4036,11 +4036,32 @@ class MooncakeConnectorWorker:
         if meta.num_external_tokens <= 0 or not meta.remote_block_ids or not meta.local_block_ids:
             return tuple(), tuple()
 
-        if len(meta.remote_block_ids) != 1 or len(meta.local_block_ids) != 1:
-            raise AssertionError(
-                "SFA replicate-K currently expects exactly one KV cache group. "
-                f"Got remote groups={len(meta.remote_block_ids)}, local groups={len(meta.local_block_ids)}."
+        # SFA replicate-K pulls only the DCP-sharded main attention cache.
+        # Replicated groups (SFA indexer, dcp=1 draft) keep complete local
+        # copies and are not part of this transfer, so select the main
+        # attention group's cache-group slot instead of requiring one group.
+        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
+            self.kv_group2layeridx,
+            self.block_size_scale,
+        )
+        block_id_idx: int | None = None
+        for group_idx, (group_spec, _) in self.kv_group2layeridx.items():
+            if group_spec.get("kv_cache_spec_type") == "MambaSpec":
+                continue
+            if is_dcp_replicated_attention_group(group_spec):
+                continue
+            block_id_idx = (
+                group_idx
+                if use_transfer_group_block_ids
+                else self._get_kv_cache_group_id(group_idx, group_spec)
             )
+            break
+        if (
+            block_id_idx is None
+            or block_id_idx >= len(meta.remote_block_ids)
+            or block_id_idx >= len(meta.local_block_ids)
+        ):
+            return tuple(), tuple()
 
         remote_cp_size = meta.remote_dcp_size
         local_cp_size = self.dcp_size
@@ -4065,8 +4086,8 @@ class MooncakeConnectorWorker:
         if num_prefix_cached_blocks > 0 and not meta.local_full_block_ids:
             raise AssertionError("SFA replicate-K requires full local block ids when prefix cache is used.")
 
-        remote_blocks = list(meta.remote_block_ids[0])
-        local_full_blocks = list((meta.local_full_block_ids or meta.local_block_ids)[0])
+        remote_blocks = list(meta.remote_block_ids[block_id_idx])
+        local_full_blocks = list((meta.local_full_block_ids or meta.local_block_ids)[block_id_idx])
         if not local_full_blocks:
             return tuple(), tuple()
 
