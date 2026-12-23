@@ -1137,6 +1137,7 @@ def _allocate_kv_cache(
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+        pool_blocks = kv_cache_config.num_blocks_of(kv_cache_tensor)
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
         if not shared_names:
             continue
@@ -1161,12 +1162,12 @@ def _allocate_kv_cache(
                 layer_spec = layer_kv_cache_spec[layer_name]
                 if is_hidden_state_cache_spec(layer_spec) or hybrid_backing is None:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(
-                        kv_cache_config.num_blocks * layer_spec.page_size_bytes,
+                        pool_blocks * layer_spec.page_size_bytes,
                         alignment,
                         device,
                     )
                     continue
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                layer_size = pool_blocks * layer_spec.page_size_bytes
                 start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
                 end = start + layer_size
                 if end > hybrid_backing.numel():
@@ -1187,7 +1188,7 @@ def _allocate_kv_cache(
                 step_backings[backing_key] = step_backing
             for layer_idx, layer_name in enumerate(shared_names):
                 layer_spec = layer_kv_cache_spec[layer_name]
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                layer_size = pool_blocks * layer_spec.page_size_bytes
                 if (
                     kv_cache_tensor.layer_stride != layer_size
                     or kv_cache_tensor.block_stride != layer_spec.page_size_bytes
@@ -1203,7 +1204,7 @@ def _allocate_kv_cache(
         if hybrid_backing is not None:
             for layer_idx, layer_name in enumerate(shared_names):
                 layer_spec = layer_kv_cache_spec[layer_name]
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                layer_size = pool_blocks * layer_spec.page_size_bytes
                 start = kv_cache_tensor.offset + layer_idx * kv_cache_tensor.layer_stride
                 kv_cache_raw_tensors[layer_name] = hybrid_backing[start : start + layer_size]
             continue
@@ -1231,8 +1232,8 @@ def _allocate_kv_cache(
         if isinstance(example_spec, AscendSFAIndexerCacheSpec):
             num_blocks = kv_cache_tensor.size // example_spec.page_size_bytes
             # vLLM #51718 packs all group layers into one tensor;
-            # kv_cache_config.num_blocks is the per-layer block count.
-            num_blocks = kv_cache_config.num_blocks
+            # pool_blocks is the per-layer block count.
+            num_blocks = pool_blocks
 
             k_tensor_size = (
                 num_blocks
@@ -1275,14 +1276,14 @@ def _allocate_kv_cache(
             for layer_name in shared_names
         ):
             for layer_name in shared_names:
-                raw_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
+                raw_size = pool_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
                 kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
             continue
 
         # vLLM #51718 packs all group layers into one tensor on main; the
         # per-layer size is the block count times this layer's own page size
         # (correct even when the tensor's group is not the largest group).
-        kv_cache_tensor_size = kv_cache_config.num_blocks * example_spec.page_size_bytes
+        kv_cache_tensor_size = pool_blocks * example_spec.page_size_bytes
         # TODO:Subsequently, extend the `AttentionSpec` class in the vLLM community and remove these branches.
         if getattr(example_spec, "store_on_host", False):
             for layer_name in shared_names:
@@ -1291,7 +1292,7 @@ def _allocate_kv_cache(
                     raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
                 k_factor, v_factor = calc_split_factor([k_dim, v_dim])
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                layer_size = pool_blocks * layer_spec.page_size_bytes
                 kv_cache_raw_tensors[layer_name] = allocate_kv_cache_tensors_for_sparse_kv_offload(
                     int(layer_size // k_factor),
                     int(layer_size // v_factor),
@@ -1309,7 +1310,7 @@ def _allocate_kv_cache(
         ) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
-                layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                layer_size = pool_blocks * layer_spec.page_size_bytes
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1792,6 +1793,11 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    _layer_pool_blocks = {
+        _ln: kv_cache_config.num_blocks_of(_d)
+        for _d in kv_cache_config.kv_cache_tensors
+        for _ln in get_kv_cache_tensor_layers(_d)
+    }
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1839,10 +1845,10 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
                 ratio = kv_cache_spec.block_size // kernel_block_size
-                page_pitch = raw_cache.numel() // (kv_cache_config.num_blocks * ratio)
+                page_pitch = raw_cache.numel() // (_layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * ratio)
                 kv_caches[layer_name] = qfa_int8_paged_cache_views(
                     raw_cache,
-                    kv_cache_config.num_blocks * ratio,
+                    _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * ratio,
                     kv_cache_spec.num_kv_heads,
                     kv_cache_spec.head_size,
                     kernel_block_size,
@@ -1868,7 +1874,7 @@ def _reshape_kv_cache_v2(
                 raw_parts = raw_cache if isinstance(raw_cache, tuple) else (raw_cache,)
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)
-                assert remainder == 0 and num_blocks >= kv_cache_config.num_blocks
+                assert remainder == 0 and num_blocks >= _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks)
                 local_block_size = group_spec.block_size // group_spec.indexer_cp_size
                 assert local_block_size % kernel_block_size == 0
 
@@ -1912,7 +1918,7 @@ def _reshape_kv_cache_v2(
                 if raw_cache.numel() % kv_cache_spec.page_size_bytes:
                     raise ValueError(f"KV cache for {layer_name} is not a whole number of pages.")
                 num_blocks = raw_cache.numel() // kv_cache_spec.page_size_bytes
-                if num_blocks < kv_cache_config.num_blocks:
+                if num_blocks < _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks):
                     raise ValueError(f"Hidden-state cache for {layer_name} has fewer blocks than KVCacheManager.")
                 # #51718 removes the backend shape hook and changes
                 # basic_cache writes to [block, :, offset, :].
@@ -1942,7 +1948,7 @@ def _reshape_kv_cache_v2(
 
             if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
                 kv_caches[layer_name] = view_kpool_tail_cache(
-                    layer_name, kv_cache_spec, raw_cache, kv_cache_config.num_blocks
+                    layer_name, kv_cache_spec, raw_cache, _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks)
                 )
                 continue
             if (
@@ -1962,7 +1968,7 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Mamba cache for {layer_name} must use one raw tensor.")
                 mamba_cache = _reshape_mamba_kv_cache(raw_cache, kv_cache_spec)
-                if mamba_cache[0].shape[0] < kv_cache_config.num_blocks:
+                if mamba_cache[0].shape[0] < _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks):
                     raise ValueError(f"Mamba cache for {layer_name} has fewer blocks than KVCacheManager.")
                 kv_caches[layer_name] = mamba_cache
                 logger.debug(
@@ -1984,7 +1990,7 @@ def _reshape_kv_cache_v2(
                 kernel_blocks_per_manager = kv_cache_spec.block_size // kernel_block_size
                 slot_bytes = kv_cache_spec.page_size_bytes // kernel_blocks_per_manager
                 component_shape = (
-                    kv_cache_config.num_blocks * kernel_blocks_per_manager,
+                    _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * kernel_blocks_per_manager,
                     kernel_block_size,
                     kv_cache_spec.num_kv_heads,
                 )
@@ -2026,7 +2032,7 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
                 page_bytes = kv_cache_spec.page_size_bytes
-                shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, kv_cache_config.num_blocks)
+                shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks))
                 if math.prod(shape[1:]) > page_bytes:
                     raise ValueError(
                         f"Step5 auxiliary cache view for {layer_name} must "

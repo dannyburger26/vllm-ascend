@@ -337,25 +337,25 @@ def collect_configured_register_regions(
                 and cache.data_ptr() + _get_tensor_span_nbytes(cache) <= configured_end
                 for cache in storage_caches
             )
-            if configured_end <= storage_end and views_fit_configured_range:
-                merge_storage_range(
-                    storage_key,
-                    aligned_start,
-                    configured_end,
-                )
-            else:
-                # Cache types that allocate components independently do not
-                # expose the standardized shared backing. Register the actual
-                # allocation range instead.
-                register_start = min(cache.data_ptr() for cache in storage_caches)
-                if storage_end <= register_start:
-                    raise ValueError(f"Invalid KV cache storage range: start={register_start}, end={storage_end}.")
-                merge_storage_range(storage_key, register_start, storage_end)
+            # Register the full raw storage extent rather than the
+            # `tensor_config.size`-bounded sub-range. A multi-group model
+            # (DSpark target + draft) can place one group's blocks past
+            # `configured_end`, failing the peer's local address validation
+            # ("Client memory verification failed, memory is not registered").
+            # Over-registering is harmless; a missed range fails the read.
+            # Start from the aligned backing boundary: ``tensor_storage_key``
+            # is only a grouping key and may be unaligned.
+            merge_storage_range(storage_key, aligned_start, storage_end)
         else:
             # Some cache types initialize component tensors independently.
             # The config size cannot be applied to every storage, so register
             # the actual range of each allocation.
             for storage_key, storage_caches in caches_by_storage.items():
+                # Components here are independently allocated, so each storage
+                # is owned by one cache and its view starts at the storage head
+                # (no shared-backing offset). Register from the earliest view
+                # pointer; aligning the raw key up would skip the allocation
+                # head of a small, unaligned tensor.
                 register_start = min(cache.data_ptr() for cache in storage_caches)
                 register_end = max(storage_key + _get_storage_nbytes(cache) for cache in storage_caches)
                 if register_end <= register_start:
