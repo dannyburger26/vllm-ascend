@@ -22,6 +22,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
+    can_fuse_dcp_addresses,
     get_sfa_dcp_local_block_table,
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
@@ -309,14 +310,30 @@ class AscendSFADCPMetadataBuilder(
         full_dcp_block_table = common_attn_metadata.block_table_tensor
         num_reqs = common_attn_metadata.num_reqs
         dcp_block_table = self._get_dcp_local_block_table(full_dcp_block_table, num_reqs)
-        block_table_replicated_view = self._build_block_table_replicated_view(
-            dcp_block_table,
-            common_attn_metadata.seq_lens,
-        )
-        slot_mapping_replicated_view = self._build_slot_mapping_replicated_view(
-            common_attn_metadata,
-            block_table_replicated_view,
-        )
+        fused = False
+        if can_fuse_dcp_addresses(self, common_attn_metadata, dcp_block_table):
+            from vllm_ascend.ops.triton.dcp.replicated_metadata import try_build_dcp_addresses
+
+            block_table_replicated_view, _, slot_mapping_replicated_view = self._ensure_replicated_view_buffers(
+                num_reqs, common_attn_metadata.num_input_tokens, dcp_block_table.shape[1]
+            )
+            fused = try_build_dcp_addresses(
+                common_attn_metadata,
+                dcp_block_table,
+                block_table_replicated_view,
+                slot_mapping_replicated_view,
+                self.dcp_size,
+                self.replicated_view_block_size,
+            )
+        if not fused:
+            block_table_replicated_view = self._build_block_table_replicated_view(
+                dcp_block_table,
+                common_attn_metadata.seq_lens,
+            )
+            slot_mapping_replicated_view = self._build_slot_mapping_replicated_view(
+                common_attn_metadata,
+                block_table_replicated_view,
+            )
 
         common_attn_metadata.slot_mapping = slot_mapping_replicated_view
         common_attn_metadata.block_table_tensor = block_table_replicated_view

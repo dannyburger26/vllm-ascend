@@ -87,6 +87,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     # In this case, developers need to set this value to "0.9.0" to make sure
     # that the correct package is installed.
     "VLLM_VERSION": lambda: os.getenv("VLLM_VERSION", None),
+    # Opt in to the experimental NPU kernels for SFA DCP metadata.
+    "VLLM_ASCEND_FUSE_SFA_DCP_METADATA": lambda: _bool_env("VLLM_ASCEND_FUSE_SFA_DCP_METADATA", False),
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
