@@ -92,6 +92,43 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
 
 
+def get_sfa_dcp_rope(positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather directly into persistent rows for the standard contiguous MLA layout.
+
+    MRV2 supplies non-negative decode positions and zeroes the padded tail.
+    Interleaved caches and mixed dtypes retain the existing gather and copy.
+    """
+    n = positions.size(0)
+    if (
+        positions.device.type == "npu"
+        and positions.ndim == 1
+        and positions.dtype == torch.int64
+        and positions.is_contiguous()
+        and 0 < n <= 2048
+        and not torch.is_grad_enabled()
+        and _cos_sin_flat is None
+        and _cos_cache is not None
+        and _sin_cache is not None
+        and _cos_mla is not None
+        and _sin_mla is not None
+        and _cos_cache.ndim == 2
+        and _cos_cache.shape == _sin_cache.shape
+        and _cos_cache.shape[1] > 0
+        and _cos_mla.shape == _sin_mla.shape
+        and _cos_mla.shape[1:] == (1, 1, _cos_cache.shape[1])
+        and _cos_mla.shape[0] >= n
+        and all(
+            t.device == positions.device and t.dtype == _cos_cache.dtype and t.is_contiguous()
+            for t in (_cos_cache, _sin_cache, _cos_mla, _sin_mla)
+        )
+    ):
+        cos, sin = _cos_mla[:n], _sin_mla[:n]
+        torch.index_select(_cos_cache, 0, positions, out=cos.view(n, -1))
+        torch.index_select(_sin_cache, 0, positions, out=sin.view(n, -1))
+        return cos, sin
+    return get_cos_and_sin_mla(positions, use_cache=True)
+
+
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     global _cos_cache
     global _sin_cache

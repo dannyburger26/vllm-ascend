@@ -7,7 +7,25 @@ layout without depending on the attention implementation or metadata builders.
 from typing import Any
 
 import torch
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
+
+from vllm_ascend import envs as envs_ascend
+
+_USE_FUSED_METADATA = HAS_TRITON and envs_ascend.VLLM_ASCEND_FUSE_SFA_DCP_METADATA
+
+
+def can_fuse_dcp_addresses(builder: Any, common: Any, local: torch.Tensor) -> bool:
+    """Keep packed pages, PCP and masked indexer writes on their established paths."""
+    return (
+        _USE_FUSED_METADATA
+        and local.device.type == "npu"
+        and not builder.use_pcp
+        and builder.blocks_per_phys_block == 1
+        and getattr(common, "req_topk_buffer_active", None) is None
+        and getattr(common, "max_query_len", None) is not None
+        and 0 < common.max_query_len <= 16
+    )
 
 
 def as_byte_view(x: torch.Tensor) -> torch.Tensor:

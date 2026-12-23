@@ -43,6 +43,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_compact_kv_metadata,
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
+    can_fuse_dcp_addresses,
     get_sfa_dcp_local_block_table,
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
@@ -59,7 +60,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla, get_sfa_dcp_rope
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -1646,7 +1647,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         pcp_context: Any | None,
         pcp_cache_group_idx: int | None,
         buffer_key: object,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         pcp_slot_mapping = None
         if self.use_pcp and pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch):
             if pcp_cache_group_idx is None:
@@ -1664,6 +1665,24 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             num_reqs,
             self.max_local_block_table_cols,
         )
+        if can_fuse_dcp_addresses(self, common_attn_metadata, dcp_block_table):
+            from vllm_ascend.ops.triton.dcp.replicated_metadata import try_build_dcp_addresses
+
+            capacity = common_attn_metadata.num_input_tokens
+            table, _, slots = self._ensure_replicated_view_buffers(
+                num_reqs, capacity, dcp_block_table.shape[1], buffer_key
+            )
+            scatter = self._get_cache_scatter_buffer(slots, buffer_key)
+            if try_build_dcp_addresses(
+                common_attn_metadata,
+                dcp_block_table,
+                table,
+                slots,
+                self.dcp_size,
+                self.replicated_view_block_size,
+                scatter,
+            ):
+                return table, slots, scatter[:capacity]
         block_table = self._build_block_table_replicated_view(
             dcp_block_table,
             common_attn_metadata.seq_lens,
@@ -1676,7 +1695,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         )
         if pcp_slot_mapping is not None:
             slot_mapping = pcp_slot_mapping
-        return block_table, slot_mapping
+        return block_table, slot_mapping, None
 
     def _copy_rope_to_metadata_buffers(
         self,
@@ -1843,6 +1862,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         mask.np[:size] = (~active.numpy()[rows]) | (positions >= ends[-1])
         slot_mapping.masked_fill_(mask.copy_to_gpu(size), -1)
 
+    def _get_cache_scatter_buffer(self, slots: torch.Tensor, buffer_key: object) -> torch.Tensor:
+        if slots.numel() > self._slot_capacity:
+            raise ValueError(f"Indexer cache-write rows {slots.numel()} exceed capacity {self._slot_capacity}")
+        buffer = self._cache_scatter_indices_buffers.get(buffer_key)
+        if buffer is None:
+            buffer = torch.empty((self._slot_capacity, 2), dtype=slots.dtype, device=slots.device)
+            self._cache_scatter_indices_buffers[buffer_key] = buffer
+        return buffer
+
     def _build_cache_scatter_indices(
         self,
         slot_mapping: torch.Tensor,
@@ -1869,12 +1897,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     rank_slots = slots.view(pcp_size, num_input_tokens)
                     slots = torch.cat((rank_slots[0, :replicated], rank_slots[:, replicated:].flatten()))
         slots = slots.view(-1)
-        if slots.numel() > self._slot_capacity:
-            raise ValueError(f"Indexer cache-write rows {slots.numel()} exceed capacity {self._slot_capacity}")
-        buffer = self._cache_scatter_indices_buffers.get(buffer_key)
-        if buffer is None:
-            buffer = torch.empty((self._slot_capacity, 2), dtype=slots.dtype, device=slots.device)
-            self._cache_scatter_indices_buffers[buffer_key] = buffer
+        buffer = self._get_cache_scatter_buffer(slots, buffer_key)
         indices = buffer[: slots.numel()]
         # reshape_kv_cache exposes kernel-sized K/scale pages even when one
         # physical allocation spans several pages. Use that same row width.
@@ -1899,8 +1922,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         num_input_tokens = common_attn_metadata.num_input_tokens
         is_pcp_sharded = uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
         pcp_context = kwargs.get("pcp_context")
+        scatter_indices = None
         if self.use_dcp:
-            block_table, slot_mapping = self._build_dcp_cache_metadata(
+            block_table, slot_mapping, scatter_indices = self._build_dcp_cache_metadata(
                 common_attn_metadata,
                 pcp_context,
                 kwargs.get("pcp_cache_group_idx"),
@@ -1918,7 +1942,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         input_positions = common_attn_metadata.positions[:num_input_tokens].long()
         block_size = self.kernel_block_size
 
-        cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
+        if scatter_indices is not None and use_cached_rope and self.use_rope:
+            cos, sin = get_sfa_dcp_rope(input_positions)
+        else:
+            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=use_cached_rope, use_rope=self.use_rope)
         cos = cos[:num_input_tokens]
         sin = sin[:num_input_tokens]
         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
@@ -2014,6 +2041,16 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 ),
             )
 
+        if scatter_indices is None:
+            scatter_indices = self._build_cache_scatter_indices(
+                slot_mapping,
+                num_input_tokens,
+                common_attn_metadata.num_actual_tokens,
+                num_decode_tokens,
+                is_pcp_sharded,
+                buffer_key,
+            )
+
         metadata = AscendSFAIndexerMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             slot_mapping=slot_mapping,
@@ -2023,14 +2060,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             sin=sin,
             cos=cos,
             block_size=block_size,
-            cache_scatter_indices=self._build_cache_scatter_indices(
-                slot_mapping,
-                num_input_tokens,
-                common_attn_metadata.num_actual_tokens,
-                num_decode_tokens,
-                is_pcp_sharded,
-                buffer_key,
-            ),
+            cache_scatter_indices=scatter_indices,
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,
