@@ -16,6 +16,11 @@ from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, SlidingWindowMLASpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,
@@ -631,17 +636,26 @@ class MooncakeSFAConnectorWorker(MooncakePullConnectorWorker):
         """Size the SFA allocation using existing layout helpers before registration."""
         block_lens: list[list[int]] = []
         rank = self.pcp_rank * self.tp_size + self.tp_rank
+        layer_blocks = getattr(self, "_layer_pool_blocks", None)
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if layer_blocks is None and kv_cache_config is not None:
+            layer_blocks = layer_pool_blocks(kv_cache_config)
+        layer_blocks = layer_blocks or {}
+        private = kv_cache_config is not None and private_pools_enabled(kv_cache_config)
         for name, spec_index in self.layer_name_to_spec_index.items():
             if self.kvpp_layer_owners.get(name) not in (None, rank):
                 continue
             spec = self.kv_cache_specs[spec_index]
             caches = as_kv_cache_tensors(self.kv_caches[name])
-            shared = (
-                self._get_shared_page_metadata(caches)
-                if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-                and not isinstance(spec, AscendSFAIndexerCacheSpec)
-                else None
-            )
+            shared = None
+            if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) and not isinstance(
+                spec, AscendSFAIndexerCacheSpec
+            ):
+                if name in layer_blocks or private:
+                    pool_blocks = layer_pool_block(layer_blocks, name)
+                else:
+                    pool_blocks = getattr(self, "num_blocks", None)
+                shared = self._get_shared_page_metadata(caches, pool_blocks)
             block_lens.append(
                 [shared[2]]
                 if shared is not None

@@ -17,6 +17,7 @@ import zmq
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 
+from vllm_ascend.core.kv_cache_pools import layer_pool_block, transfer_block_size_scale
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     DSparkContextReceiver,
@@ -67,6 +68,12 @@ class ConsumerReadState:
     dspark_context_receiver: DSparkContextReceiver | None = None
     dspark_draft_kv_metadata: dict[str, DraftKVCacheMetadata] = field(default_factory=dict)
     dspark_draft_blocks_by_req: dict[str, dict[int, tuple[int, ...]]] = field(default_factory=dict)
+    # Private pools: layers may own pools of different sizes. Main layers are
+    # indexed by their own group; the resident indexer/scale caches use the
+    # indexer layer's pool size rather than the global minimum.
+    layer_pool_blocks: dict[str, int] = field(default_factory=dict)
+    indexer_names: list[str | None] = field(default_factory=list)
+    private_pools: bool = False
 
 
 def _coalesce_desc(
@@ -554,6 +561,27 @@ class MembPullReadThread(threading.Thread):
                 f"MembPull main KV layout mismatch for {layer_name}: P=({p_k_len}, {p_v_len}), D=({d_k_len}, {d_v_len})"
             )
         d_indexer = state.indexer_tensors[pool_idx]
+        indexer_name = state.indexer_names[pool_idx] if pool_idx < len(state.indexer_names) else None
+        if indexer_name is not None and indexer_name in state.layer_pool_blocks:
+            indexer_blocks: int | None = layer_pool_block(state.layer_pool_blocks, indexer_name)
+        elif state.private_pools:
+            indexer_blocks = None
+        else:
+            indexer_blocks = state.num_blocks
+
+        def _indexer_scale_factor(tensor: Any, component: str) -> int:
+            if indexer_blocks is None:
+                raise RuntimeError(
+                    f"MembPull read requires a private-pool block count for layer {layer_name!r}: "
+                    f"indexer layer {indexer_name!r} is missing from layer_pool_blocks."
+                )
+            return transfer_block_size_scale(
+                tensor.shape[0],
+                indexer_blocks,
+                layer_name=indexer_name or layer_name,
+                component=component,
+            )
+
         if p_has_indexer != (d_indexer is not None):
             raise RuntimeError(
                 f"MembPull indexer presence mismatch for {layer_name}: P={p_has_indexer}, D={d_indexer is not None}"
@@ -568,7 +596,7 @@ class MembPullReadThread(threading.Thread):
                 )
             p_dsa_len = p_block_len[indexer_pos] * p_block_size_scale[indexer_pos]
             d_dsa_row_len = d_indexer.element_size() * math.prod(d_indexer.shape[1:])
-            d_dsa_len = d_dsa_row_len * (d_indexer.shape[0] // state.num_blocks)
+            d_dsa_len = d_dsa_row_len * _indexer_scale_factor(d_indexer, "indexer")
             if p_dsa_len != d_dsa_len:
                 raise RuntimeError(
                     f"MembPull indexer layout mismatch for {layer_name}: "
@@ -597,7 +625,7 @@ class MembPullReadThread(threading.Thread):
             else:
                 p_scale_len = p_block_len[scale_pos] * p_block_size_scale[scale_pos]
                 d_scale_row_len = scale_tensor.element_size() * math.prod(scale_tensor.shape[1:])
-                d_scale_factor = scale_tensor.shape[0] // state.num_blocks
+                d_scale_factor = _indexer_scale_factor(scale_tensor, "indexer_scale")
                 d_scale_len = d_scale_row_len * d_scale_factor
                 if p_scale_len != d_scale_len:
                     scale = {

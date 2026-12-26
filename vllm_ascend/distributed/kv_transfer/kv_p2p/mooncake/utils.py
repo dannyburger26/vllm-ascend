@@ -25,6 +25,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_pools import private_pools_enabled, validate_registered_spans
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -290,6 +291,7 @@ def collect_configured_register_regions(
 ) -> RegisterRegions:
     """Collect one registration range per configured backing storage."""
     ranges_by_storage: dict[int, tuple[int, int]] = {}
+    spans_by_storage: dict[int, list[tuple[int, int]]] = {}
     configured_tensor_count = 0
 
     def merge_storage_range(
@@ -319,6 +321,11 @@ def collect_configured_register_regions(
         for cache in cache_tensors:
             storage_key = tensor_storage_key(cache)
             caches_by_storage.setdefault(storage_key, []).append(cache)
+        for storage_key, storage_caches in caches_by_storage.items():
+            spans_by_storage.setdefault(storage_key, []).extend(
+                (cache.data_ptr(), cache.data_ptr() + _get_tensor_span_nbytes(cache))
+                for cache in storage_caches
+            )
 
         if len(caches_by_storage) == 1:
             # The model runner over-allocates by one alignment unit and returns
@@ -366,6 +373,14 @@ def collect_configured_register_regions(
 
     if not ranges_by_storage:
         raise ValueError("KV cache config contains no registerable tensors.")
+    if private_pools_enabled(kv_cache_config):
+        # Private pools place group regions at non-zero offsets inside the
+        # backing storage; every view must fall inside the registered span.
+        validate_registered_spans(
+            spans_by_storage,
+            ranges_by_storage,
+            context="collect_configured_register_regions",
+        )
 
     ptrs = [region[0] for region in ranges_by_storage.values()]
     lengths = [region[1] - region[0] for region in ranges_by_storage.values()]

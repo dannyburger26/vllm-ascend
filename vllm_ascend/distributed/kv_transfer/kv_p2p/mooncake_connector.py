@@ -65,6 +65,12 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+    transfer_block_size_scale,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
@@ -2701,22 +2707,9 @@ class MooncakeConnectorWorker:
         logger.info("num_blocks: %s", self.num_blocks)
         # Per-group private pools: `num_blocks` is only the smallest pool, so
         # `tensor_num_blocks // self.num_blocks` is not the kernel expansion
-        # factor for larger pools. Resolve each layer's own pool size.
-        _layer_pool_blocks: dict[str, int] = {}
-        if getattr(self.kv_cache_config, "pool_num_blocks_list", None) is not None:
-            try:
-                from vllm_ascend.utils import get_kv_cache_tensor_layers
-            except Exception:
-                get_kv_cache_tensor_layers = None
-            for _tensor in self.kv_cache_config.kv_cache_tensors:
-                _nb = self.kv_cache_config.num_blocks_of(_tensor)
-                _lns = (
-                    get_kv_cache_tensor_layers(_tensor)
-                    if get_kv_cache_tensor_layers is not None
-                    else getattr(_tensor, "layers", [])
-                )
-                for _ln in _lns:
-                    _layer_pool_blocks[_ln] = _nb
+        # factor for larger pools. Resolve each layer's own pool size once
+        # through the shared helper.
+        self._layer_pool_blocks = layer_pool_blocks(self.kv_cache_config)
         self.kv_caches = kv_caches
         # Maps each KV cache group to its serialized group spec and physical
         # layer indices: {group_id: (group_spec, [layer_idx0, layer_idx1, ...])}.
@@ -2751,8 +2744,15 @@ class MooncakeConnectorWorker:
             layer_idx = layer_name_to_idx[layer_name]
             for single_kv_cache in self._as_kv_cache_tuple(kv_cache_tuple):
                 tensor_num_blocks = single_kv_cache.shape[0]
-                _scale_div = _layer_pool_blocks.get(layer_name, self.num_blocks)
-                block_size_scale = (tensor_num_blocks // _scale_div) if _scale_div else 1
+                block_size_scale = transfer_block_size_scale(
+                    tensor_num_blocks,
+                    layer_pool_block(
+                        self._layer_pool_blocks,
+                        layer_name,
+                        fallback=None if private_pools_enabled(self.kv_cache_config) else self.num_blocks,
+                    ),
+                    layer_name=layer_name,
+                )
                 block_shape = single_kv_cache.shape[1:]
                 self.block_len_per_addr[layer_idx].append(single_kv_cache.element_size() * math.prod(block_shape))
                 self.block_stride_per_addr[layer_idx].append(single_kv_cache.stride(0) * single_kv_cache.element_size())

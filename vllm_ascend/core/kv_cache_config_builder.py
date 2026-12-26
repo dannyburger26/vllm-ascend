@@ -10,6 +10,7 @@ no longer needs a monkey patch for these decisions.
 """
 
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 
@@ -25,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
@@ -40,7 +42,15 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
-from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
+    AscendPackedAttentionSpec,
+    may_override_num_blocks,
+)
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_blocks,
+    validate_private_pool_config,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -106,6 +116,19 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cac
 from vllm_ascend.utils import vllm_version_is
 
 logger = init_logger_ascend(__name__)
+
+# Connectors whose worker geometry resolves each layer's own KV pool block
+# count. Everything else still divides by the global minimum `num_blocks` and
+# is rejected in private-pool mode instead of silently producing bad scales.
+_PRIVATE_POOL_CONNECTORS = frozenset(
+    {
+        "MooncakeConnectorV1",
+        "MooncakeConnectorV2",
+        "MooncakePullConnector",
+        "MooncakePushConnector",
+        "SfaRemoteD2HConnector",
+    }
+)
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -250,22 +273,40 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self, vllm_config, kv_cache_groups, num_blocks, pool_num_blocks_list=None
     ) -> KVCacheConfig:
         if pool_num_blocks_list is not None:
-            # Private pools need the upstream disjoint-region geometry. The
-            # Ascend placements below all assume the shared-pool overlay, so
-            # they cannot express per-group regions; delegate to upstream and
-            # say so loudly. Use the Ascend logger factory: the Ascend logging
-            # framework monkey-patches ``vllm.logger.init_logger``.
+            # Private pools need disjoint per-group regions. Until every Ascend
+            # placement is pool-aware, allow only configurations whose generic
+            # upstream geometry is known to be compatible and fail closed for
+            # the rest instead of silently dropping an Ascend placement.
+            reason = self._private_pool_unsupported_reason(vllm_config, kv_cache_groups)
+            if reason is not None:
+                raise ValueError(
+                    f"VLLM_PER_GROUP_KV_POOLS private pools are not supported for this "
+                    f"configuration: {reason}. Turn VLLM_PER_GROUP_KV_POOLS off."
+                )
+            model_type = getattr(
+                getattr(getattr(vllm_config, "model_config", None), "hf_config", None),
+                "model_type",
+                None,
+            )
+            # Use the Ascend logger factory: the Ascend logging framework
+            # monkey-patches ``vllm.logger.init_logger``.
             logger.warning(
-                "Per-group KV pools active (%s): bypassing the Ascend cache "
-                "placements and using upstream disjoint-region geometry. If "
-                "this model's layout needs an Ascend placement, turn "
-                "VLLM_PER_GROUP_KV_POOLS off.",
+                "Per-group KV pools active (%s): using upstream disjoint-region geometry "
+                "for model_type=%s (pool-aware Ascend placement not applied).",
                 pool_num_blocks_list,
+                model_type,
             )
             config = super().get_kv_cache_config_from_groups(
                 vllm_config, kv_cache_groups, num_blocks, pool_num_blocks_list
             )
             config.kv_cache_groups = kv_cache_groups
+            validate_private_pool_config(config)
+            layer_blocks = layer_pool_blocks(config)
+            logger.info(
+                "Per-group KV pool geometry: pools=%s, resolved_layers=%d",
+                pool_num_blocks_list,
+                len(layer_blocks),
+            )
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
@@ -305,6 +346,90 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
+
+    def _private_pool_unsupported_reason(self, vllm_config, kv_cache_groups) -> str | None:
+        """Return why private pools cannot be used, or ``None`` when supported."""
+        if is_qsa_hisparse_enabled(vllm_config) or _is_hisparse_enabled(vllm_config):
+            return "HiSparse/QSA placements still assume the shared pool"
+        from vllm_ascend.ascend_config import KVPPConfig
+        from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+
+        if KVPPConfig.from_vllm_config(vllm_config).size > 1:
+            return "KVPP partitions layers across ranks with one global num_blocks"
+        if is_c8_mxfp_kv_quant(vllm_config):
+            return "C8 MXFP8 KV quantization still derives per-layer scales from the global num_blocks"
+        if is_qfa_int8_kv_quant(vllm_config):
+            return "QFA INT8 KV quantization is not validated with private per-group pools"
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        if transfer is not None:
+            if get_layerwise_offload_config(transfer) is not None or get_cache_reuse_policy(vllm_config) is not None:
+                return "layerwise cache reuse still requires a shared backing allocation"
+            connector_reason = self._connector_private_pool_reason(transfer)
+            if connector_reason is not None:
+                return connector_reason
+        model_type = getattr(
+            getattr(getattr(vllm_config, "model_config", None), "hf_config", None),
+            "model_type",
+            None,
+        )
+        if model_type == "qwen4_exp":
+            return "Qwen4 QSA cache layouts are built from the global num_blocks"
+        if model_type == "gemma4_text":
+            return "Gemma4 shared full/sliding attention overlay assumes one pool"
+        if not kv_cache_groups:
+            return "no KV cache groups provided to validate KV cache specs"
+        attention_precisions: set[tuple[object, object]] = set()
+        for group in kv_cache_groups:
+            specs = getattr(group, "kv_cache_specs", None)
+            if isinstance(specs, Mapping):
+                group_specs = tuple(specs.values())
+            else:
+                spec = getattr(group, "kv_cache_spec", None)
+                inner = getattr(spec, "kv_cache_specs", None)
+                if isinstance(inner, Mapping):
+                    group_specs = tuple(inner.values())
+                elif spec is not None:
+                    group_specs = (spec,)
+                else:
+                    group_specs = ()
+            if not group_specs:
+                return f"cannot inspect KV cache specs for group {group!r}; refusing private KV pools"
+            for spec in group_specs:
+                if isinstance(spec, (MambaSpec, LegacyMambaSpec)):
+                    return "Mamba/hybrid groups still require a shared pool and per-layer state accounting"
+                if isinstance(spec, (AscendPackedAttentionSpec, AscendIndexerKPoolTailSpec)):
+                    return f"{type(spec).__name__} packed/pooled layouts are not pool-aware yet"
+                if isinstance(spec, AttentionSpec):
+                    attention_precisions.add(
+                        (getattr(spec, "dtype", None), getattr(spec, "kv_quant_mode", None))
+                    )
+        if len(attention_precisions) > 1:
+            return (
+                "mixed-precision KV cache (needs_kv_cache_zeroing) still zeroes blocks with the "
+                "global num_blocks"
+            )
+        return None
+
+    def _connector_private_pool_reason(self, transfer) -> str | None:
+        connector = getattr(transfer, "kv_connector", None)
+        if connector in _PRIVATE_POOL_CONNECTORS:
+            return None
+        if connector == "MultiConnector":
+            extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+            children = extra.get("connectors") if isinstance(extra, Mapping) else None
+            if isinstance(children, list) and children:
+                for child in children:
+                    child_name = child.get("kv_connector") if isinstance(child, Mapping) else None
+                    if child_name not in _PRIVATE_POOL_CONNECTORS:
+                        return (
+                            f"MultiConnector child {child_name!r} still derives transfer geometry "
+                            "from the global num_blocks"
+                        )
+                return None
+        return (
+            f"kv_connector={connector!r} still derives transfer geometry from the global num_blocks "
+            f"(pool-aware connectors: {sorted(_PRIVATE_POOL_CONNECTORS)})"
+        )
 
     def _place_native_replicated_draft_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups

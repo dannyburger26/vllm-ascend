@@ -40,6 +40,12 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+    transfer_block_size_scale,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -489,7 +495,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             page_stride,
             block_len,
             tuple(selected_cache.shape[1:]),
-            num_tensor_blocks // _pool_blocks,
+            transfer_block_size_scale(num_tensor_blocks, _pool_blocks, layer_name="shared page metadata"),
         )
 
     @staticmethod
@@ -596,13 +602,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         """Register configured KV cache allocations and publish metadata."""
         self.num_blocks = self.kv_cache_config.num_blocks
         # Private pools: a layer's tensor is sized by its own pool, which can
-        # exceed the global `num_blocks` (the smallest pool). Resolve it per
-        # layer so the geometry below is not derived from the global minimum.
-        self._layer_pool_blocks: dict[str, int] = {}
-        for _tensor in self.kv_cache_config.kv_cache_tensors:
-            _blocks = self.kv_cache_config.num_blocks_of(_tensor)
-            for _layer in _tensor.layers:
-                self._layer_pool_blocks[_layer] = _blocks
+        # exceed the global `num_blocks` (the smallest pool). Resolve it once
+        # per layer through the shared helper so geometry is never derived from
+        # the global minimum.
+        self._layer_pool_blocks = layer_pool_blocks(self.kv_cache_config)
         logger.info("num_blocks: %s", self.num_blocks)
         self.kv_caches = kv_caches
         self._build_kv_cache_spec_mappings()
@@ -665,10 +668,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
+                _pool_blocks = layer_pool_block(
+                    self._layer_pool_blocks,
+                    layer_name,
+                    fallback=None if private_pools_enabled(self.kv_cache_config) else self.num_blocks,
+                )
                 shared_page_metadata = (
-                    self._get_shared_page_metadata(
-                        caches, self._layer_pool_blocks.get(layer_name)
-                    )
+                    self._get_shared_page_metadata(caches, _pool_blocks)
                     if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
@@ -703,15 +709,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
                         block_shapes.append(block_shape)
-                        _pool_blocks = self._layer_pool_blocks.get(
-                            layer_name, self.num_blocks
-                        )
-                        if _pool_blocks <= 0 or tensor_num_blocks % _pool_blocks:
-                            raise ValueError(
-                                f"Invalid block geometry for layer {layer_name!r}: "
-                                f"tensor_blocks={tensor_num_blocks}, pool_blocks={_pool_blocks}"
+                        block_size_scales.append(
+                            transfer_block_size_scale(
+                                tensor_num_blocks, _pool_blocks, layer_name=layer_name
                             )
-                        block_size_scales.append(tensor_num_blocks // _pool_blocks)
+                        )
 
                 layer_names.append(layer_name)
                 layer_block_size = spec.block_size

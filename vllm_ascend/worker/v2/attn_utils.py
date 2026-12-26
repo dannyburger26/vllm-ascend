@@ -96,6 +96,12 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+    tensor_pool_blocks,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -991,6 +997,10 @@ def allocate_shared_attention_kv_cache(
     Check only the shared backing and contiguous strides required here:
     upstream permits alignment padding that this K/V split cannot consume.
     """
+    if private_pools_enabled(kv_cache_config):
+        raise ValueError(
+            "Shared full/sliding attention KV cache overlay does not support private per-group KV pools."
+        )
     descriptors = kv_cache_config.kv_cache_tensors
     specs = _get_layer_kv_cache_specs(kv_cache_config)
     sizes = {descriptor.size for descriptor in descriptors}
@@ -1078,6 +1088,10 @@ def _allocate_kv_cache(
     # generic main layout, which treats descriptor layers as independent
     # regions within one common backing.
     if uses_padded_page_layout and has_shared_slot_descriptors:
+        if private_pools_enabled(kv_cache_config):
+            raise ValueError(
+                "Padded shared-slot KV cache layouts do not support private per-group KV pools."
+            )
         slot_layers: set[str] = set()
         for descriptor in kv_cache_config.kv_cache_tensors:
             names = get_kv_cache_tensor_layers(descriptor)
@@ -1123,6 +1137,8 @@ def _allocate_kv_cache(
         kv_cache_config.num_blocks,
     )
     if qwen4_cache_layout is not None:
+        if private_pools_enabled(kv_cache_config):
+            raise ValueError("Qwen4 QSA KV cache layout does not support private per-group KV pools.")
         return qwen4_cache_layout.allocate_backing(lambda size: _allocate_int8_cache_tensor(size, alignment, device))
 
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
@@ -1137,7 +1153,7 @@ def _allocate_kv_cache(
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-        pool_blocks = kv_cache_config.num_blocks_of(kv_cache_tensor)
+        pool_blocks = tensor_pool_blocks(kv_cache_config, kv_cache_tensor)
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
         if not shared_names:
             continue
@@ -1512,7 +1528,7 @@ def create_kv_cache_runtime_views(
 
     def _slice_layer(name: str, layer_spec: KVCacheSpec):
         descriptor, layer_index = placements[name]
-        num_blocks = kv_cache_config.num_blocks_of(descriptor)
+        num_blocks = tensor_pool_blocks(kv_cache_config, descriptor)
         start = descriptor.offset + layer_index * descriptor.layer_stride
         span = (num_blocks - 1) * descriptor.block_stride + layer_spec.page_size_bytes
         if (
@@ -1793,11 +1809,12 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
-    _layer_pool_blocks = {
-        _ln: kv_cache_config.num_blocks_of(_d)
-        for _d in kv_cache_config.kv_cache_tensors
-        for _ln in get_kv_cache_tensor_layers(_d)
-    }
+    _layer_pool_blocks = layer_pool_blocks(kv_cache_config)
+    _legacy_pool_fallback = None if private_pools_enabled(kv_cache_config) else kv_cache_config.num_blocks
+
+    def _layer_blocks(layer_name: str) -> int:
+        return layer_pool_block(_layer_pool_blocks, layer_name, fallback=_legacy_pool_fallback)
+
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1806,6 +1823,8 @@ def _reshape_kv_cache_v2(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
     )
+    if qwen4_cache_layout is not None and private_pools_enabled(kv_cache_config):
+        raise ValueError("Qwen4 QSA KV cache layout does not support private per-group KV pools.")
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -1845,10 +1864,10 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
                 ratio = kv_cache_spec.block_size // kernel_block_size
-                page_pitch = raw_cache.numel() // (_layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * ratio)
+                page_pitch = raw_cache.numel() // (_layer_blocks(layer_name) * ratio)
                 kv_caches[layer_name] = qfa_int8_paged_cache_views(
                     raw_cache,
-                    _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * ratio,
+                    _layer_blocks(layer_name) * ratio,
                     kv_cache_spec.num_kv_heads,
                     kv_cache_spec.head_size,
                     kernel_block_size,
@@ -1874,7 +1893,7 @@ def _reshape_kv_cache_v2(
                 raw_parts = raw_cache if isinstance(raw_cache, tuple) else (raw_cache,)
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)
-                assert remainder == 0 and num_blocks >= _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks)
+                assert remainder == 0 and num_blocks >= _layer_blocks(layer_name)
                 local_block_size = group_spec.block_size // group_spec.indexer_cp_size
                 assert local_block_size % kernel_block_size == 0
 
@@ -1918,7 +1937,7 @@ def _reshape_kv_cache_v2(
                 if raw_cache.numel() % kv_cache_spec.page_size_bytes:
                     raise ValueError(f"KV cache for {layer_name} is not a whole number of pages.")
                 num_blocks = raw_cache.numel() // kv_cache_spec.page_size_bytes
-                if num_blocks < _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks):
+                if num_blocks < _layer_blocks(layer_name):
                     raise ValueError(f"Hidden-state cache for {layer_name} has fewer blocks than KVCacheManager.")
                 # #51718 removes the backend shape hook and changes
                 # basic_cache writes to [block, :, offset, :].
@@ -1948,7 +1967,7 @@ def _reshape_kv_cache_v2(
 
             if isinstance(kv_cache_spec, AscendIndexerKPoolTailSpec):
                 kv_caches[layer_name] = view_kpool_tail_cache(
-                    layer_name, kv_cache_spec, raw_cache, _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks)
+                    layer_name, kv_cache_spec, raw_cache, _layer_blocks(layer_name)
                 )
                 continue
             if (
@@ -1968,7 +1987,7 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Mamba cache for {layer_name} must use one raw tensor.")
                 mamba_cache = _reshape_mamba_kv_cache(raw_cache, kv_cache_spec)
-                if mamba_cache[0].shape[0] < _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks):
+                if mamba_cache[0].shape[0] < _layer_blocks(layer_name):
                     raise ValueError(f"Mamba cache for {layer_name} has fewer blocks than KVCacheManager.")
                 kv_caches[layer_name] = mamba_cache
                 logger.debug(
@@ -1990,7 +2009,7 @@ def _reshape_kv_cache_v2(
                 kernel_blocks_per_manager = kv_cache_spec.block_size // kernel_block_size
                 slot_bytes = kv_cache_spec.page_size_bytes // kernel_blocks_per_manager
                 component_shape = (
-                    _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks) * kernel_blocks_per_manager,
+                    _layer_blocks(layer_name) * kernel_blocks_per_manager,
                     kernel_block_size,
                     kv_cache_spec.num_kv_heads,
                 )
@@ -2032,7 +2051,9 @@ def _reshape_kv_cache_v2(
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
                 page_bytes = kv_cache_spec.page_size_bytes
-                shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, _layer_pool_blocks.get(layer_name, kv_cache_config.num_blocks))
+                shape = compute_layer_kv_cache_shape_bytes(
+                    kv_cache_spec, _layer_blocks(layer_name)
+                )
                 if math.prod(shape[1:]) > page_bytes:
                     raise ValueError(
                         f"Step5 auxiliary cache view for {layer_name} must "

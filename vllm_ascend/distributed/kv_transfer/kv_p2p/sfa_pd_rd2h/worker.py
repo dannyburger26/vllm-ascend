@@ -30,6 +30,12 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+    transfer_block_size_scale,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     DSparkContextReceiver,
@@ -484,6 +490,9 @@ class SFAPDRD2HConsumerWorker:
 
     def _build_consumer_read_state(self) -> ConsumerReadState:
         assert self.offload_manager is not None
+        layer_blocks = getattr(self, "_layer_pool_blocks", None)
+        if layer_blocks is None:
+            layer_blocks = layer_pool_blocks(self.kv_cache_config)
         return ConsumerReadState(
             num_blocks=self.kv_cache_config.num_blocks,
             tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
@@ -504,6 +513,9 @@ class SFAPDRD2HConsumerWorker:
             block_size=self._copy_sfa_block_size,
             dspark_draft_kv_metadata=self.dspark_draft_kv_metadata,
             dspark_draft_blocks_by_req=self._dspark_draft_blocks_by_req,
+            layer_pool_blocks=layer_blocks,
+            indexer_names=list(getattr(self, "_indexer_names", ())),
+            private_pools=private_pools_enabled(self.kv_cache_config),
         )
 
     def _register_memfabric_pull(
@@ -514,11 +526,14 @@ class SFAPDRD2HConsumerWorker:
         assert self.offload_manager is not None
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
+        layer_blocks = layer_pool_blocks(self.kv_cache_config)
+        self._layer_pool_blocks = layer_blocks
         main_names = list(self.offload_manager.offload_layer_names)
         draft_names = set(self.dspark_draft_layer_names)
         indexer_by_layer = {
             _layer_idx(name): name for name in kv_caches if "indexer" in name.lower() and name not in draft_names
         }
+        self._indexer_names = [indexer_by_layer.get(_layer_idx(name)) for name in main_names]
         if draft_names:
             self.dspark_draft_kv_metadata = build_draft_kv_metadata(self.kv_cache_config, kv_caches)
 
@@ -560,6 +575,9 @@ class SFAPDRD2HConsumerWorker:
             indexer_t = self._indexer_tensors[pool_idx]
             indexer_scale_t = self._indexer_scale_tensors[pool_idx]
             cpu_pool = self._cpu_pools[pool_idx]
+            main_blocks = layer_pool_block(layer_blocks, mname)
+            indexer_name = self._indexer_names[pool_idx]
+            indexer_blocks = layer_pool_block(layer_blocks, indexer_name) if indexer_name is not None else num_blocks
             if cpu_pool is not None:
                 k_cpu, v_cpu = cpu_pool
                 addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]
@@ -567,19 +585,36 @@ class SFAPDRD2HConsumerWorker:
                     k_cpu.element_size() * math.prod(k_cpu.shape[1:]),
                     v_cpu.element_size() * math.prod(v_cpu.shape[1:]),
                 ]
-                scales = [k_cpu.shape[0] // num_blocks, v_cpu.shape[0] // num_blocks]
+                scales = [
+                    transfer_block_size_scale(k_cpu.shape[0], main_blocks, layer_name=mname, component="k"),
+                    transfer_block_size_scale(v_cpu.shape[0], main_blocks, layer_name=mname, component="v"),
+                ]
             else:
                 addrs, block_lens, scales = [], [], []
             groups = [main_group_idx] * len(addrs)
             if indexer_t is not None:
                 addrs.append(indexer_t.data_ptr())
                 block_lens.append(indexer_t.element_size() * math.prod(indexer_t.shape[1:]))
-                scales.append(indexer_t.shape[0] // num_blocks)
+                scales.append(
+                    transfer_block_size_scale(
+                        indexer_t.shape[0],
+                        indexer_blocks,
+                        layer_name=indexer_name or mname,
+                        component="indexer",
+                    )
+                )
                 groups.append(indexer_group_idx)
             if indexer_scale_t is not None:
                 addrs.append(indexer_scale_t.data_ptr())
                 block_lens.append(indexer_scale_t.element_size() * math.prod(indexer_scale_t.shape[1:]))
-                scales.append(indexer_scale_t.shape[0] // num_blocks)
+                scales.append(
+                    transfer_block_size_scale(
+                        indexer_scale_t.shape[0],
+                        indexer_blocks,
+                        layer_name=indexer_name or mname,
+                        component="indexer_scale",
+                    )
+                )
                 groups.append(indexer_group_idx)
             self.layer_metadata[mname] = LayerMetadata(
                 tensor_group_idx=groups,
@@ -848,7 +883,7 @@ class SFAPDRD2HProducerWorker:
             for layer_name in kv_cache_group.layer_names:
                 layer2group_ids[layer_name] = group_idx
 
-        num_blocks = self.kv_cache_config.num_blocks
+        layer_blocks = layer_pool_blocks(self.kv_cache_config)
         draft_names = set(self.dspark_draft_layer_names)
         target_caches = {name: cache for name, cache in kv_caches.items() if name not in draft_names}
         main_by_layer = {_layer_idx(name): name for name in target_caches if "indexer" not in name.lower()}
@@ -860,21 +895,23 @@ class SFAPDRD2HProducerWorker:
             layer_meta: LayerMetadata,
             cache_or_caches: Any,
             group_idx: int,
+            layer_name: str,
         ) -> None:
             if not isinstance(cache_or_caches, (list, tuple)):
                 cache_or_caches = (cache_or_caches,)
+            pool_blocks = layer_pool_block(layer_blocks, layer_name)
             for single_kv_cache in cache_or_caches:
                 tensor_num_blocks = single_kv_cache.shape[0]
-                if tensor_num_blocks % num_blocks != 0:
-                    raise ValueError("The external block size must be an integer multiple of the kernel block size.")
                 layer_meta.tensor_group_idx.append(group_idx)
                 layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
                 layer_meta.block_len.append(single_kv_cache.element_size() * math.prod(single_kv_cache.shape[1:]))
-                layer_meta.block_size_scale.append(tensor_num_blocks // num_blocks)
+                layer_meta.block_size_scale.append(
+                    transfer_block_size_scale(tensor_num_blocks, pool_blocks, layer_name=layer_name)
+                )
 
         for physical_idx, main_name in sorted(main_by_layer.items()):
             layer_meta = LayerMetadata([], [], [], [])
-            _append_cache_tensors(layer_meta, target_caches[main_name], layer2group_ids[main_name])
+            _append_cache_tensors(layer_meta, target_caches[main_name], layer2group_ids[main_name], main_name)
             layer_meta.main_tensor_count = len(layer_meta.kv_caches_base_addr)
             if layer_meta.main_tensor_count != 2:
                 raise RuntimeError(
@@ -887,6 +924,7 @@ class SFAPDRD2HProducerWorker:
                     layer_meta,
                     target_caches[indexer_name],
                     layer2group_ids[indexer_name],
+                    indexer_name,
                 )
                 layer_meta.has_indexer = True
             self.layer_metadata[main_name] = layer_meta

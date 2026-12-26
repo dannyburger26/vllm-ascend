@@ -33,6 +33,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -325,11 +330,18 @@ def get_sparse_kv_offload_cpu_pool_size_bytes(
             layer_specs.update(get_group_layout(group).kv_cache_specs)
         else:
             layer_specs.update((layer_name, get_group_layout(group)) for layer_name in group.layer_names)
-    host_specs = [spec for spec in layer_specs.values() if getattr(spec, "store_on_host", False)]
-    if not host_specs:
+    host_layer_specs = [
+        (layer_name, spec) for layer_name, spec in layer_specs.items() if getattr(spec, "store_on_host", False)
+    ]
+    if not host_layer_specs:
         raise ValueError("Sparse KV offload requires host-resident KV cache specs")
-    raw_host_bytes = kv_cache_config.num_blocks * sum(spec.page_size_bytes for spec in host_specs)
-    alignment_reserve_bytes = len(host_specs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
+    layer_blocks = layer_pool_blocks(kv_cache_config)
+    legacy_fallback = None if private_pools_enabled(kv_cache_config) else kv_cache_config.num_blocks
+    raw_host_bytes = sum(
+        layer_pool_block(layer_blocks, layer_name, fallback=legacy_fallback) * spec.page_size_bytes
+        for layer_name, spec in host_layer_specs
+    )
+    alignment_reserve_bytes = len(host_layer_specs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
     return raw_host_bytes + alignment_reserve_bytes
 
 
@@ -575,21 +587,22 @@ class SparseKVOffloadManager:
 
         dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * (1 << 30))
         planned_pool_size_bytes = get_sparse_kv_offload_cpu_pool_size_bytes(kv_cache_config)
+        pool_desc = getattr(kv_cache_config, "pool_num_blocks_list", None) or kv_cache_config.num_blocks
         if planned_pool_size_bytes > dram_limit_bytes:
             raise ValueError(
                 "Sparse KV offload planned CPU pool exceeds DRAM limit after "
                 "alignment: "
                 f"planned={planned_pool_size_bytes / (1 << 30):.2f} GiB, "
                 f"limit={sparse_kv_offload_config.dram_size_per_dp_GB} GiB, "
-                f"num_blocks={kv_cache_config.num_blocks}"
+                f"pool_blocks={pool_desc}"
             )
         actual_pool_size_bytes = min(planned_pool_size_bytes, dram_limit_bytes)
         logger.info(
             "SparseKVOffloadManager starts CPU KV pool initialization: "
-            "planned=%.2f GiB, configured_limit=%s GiB, num_blocks=%s.",
+            "planned=%.2f GiB, configured_limit=%s GiB, pool_blocks=%s.",
             actual_pool_size_bytes / (1 << 30),
             sparse_kv_offload_config.dram_size_per_dp_GB,
-            kv_cache_config.num_blocks,
+            pool_desc,
         )
         config = offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
@@ -895,17 +908,26 @@ class SparseKVOffloadManager:
         shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
         shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
         if self.tp_rank == 0:
+            layer_blocks = layer_pool_blocks(self.kv_cache_config)
+            legacy_fallback = None if private_pools_enabled(self.kv_cache_config) else self.kv_cache_config.num_blocks
             for layer_id in range(self.num_layers):
+                layer_name = self.offload_layer_names[layer_id]
+                pool_blocks = layer_pool_block(layer_blocks, layer_name, fallback=legacy_fallback)
                 k_cpu = self.k_caches_cpu[layer_id]
                 v_cpu = self.v_caches_cpu[layer_id]
                 gvas_k_tensor[layer_id] = k_cpu.data_ptr()
                 gvas_v_tensor[layer_id] = v_cpu.data_ptr()
-                cpu_block_lens_tensor[layer_id, 0] = (
-                    k_cpu.numel() * k_cpu.element_size() // self.kv_cache_config.num_blocks
-                )
-                cpu_block_lens_tensor[layer_id, 1] = (
-                    v_cpu.numel() * v_cpu.element_size() // self.kv_cache_config.num_blocks
-                )
+                k_bytes = k_cpu.numel() * k_cpu.element_size()
+                v_bytes = v_cpu.numel() * v_cpu.element_size()
+                k_block_len, k_remainder = divmod(k_bytes, pool_blocks)
+                v_block_len, v_remainder = divmod(v_bytes, pool_blocks)
+                if k_remainder or v_remainder:
+                    raise ValueError(
+                        f"Sparse KV offload layer {layer_name!r} host cache bytes "
+                        f"({k_bytes}, {v_bytes}) are not a multiple of its pool's {pool_blocks} blocks."
+                    )
+                cpu_block_lens_tensor[layer_id, 0] = k_block_len
+                cpu_block_lens_tensor[layer_id, 1] = v_block_len
             shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
             shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
         self.tp_group.broadcast(gvas_k_tensor, src=0)
@@ -1584,7 +1606,32 @@ class SparseKVOffloadManager:
     def _d2h_init_state(self) -> None:
         """Infer host-pool geometry and allocate the dormant D2H control state."""
         self.d2h_host_kv_cache_group_id = self._infer_host_kv_cache_group_id(self.kv_cache_config)
-        self.d2h_host_num_blocks = self.kv_cache_config.num_blocks
+        host_group = self.kv_cache_config.kv_cache_groups[self.d2h_host_kv_cache_group_id]
+        host_layer_names = list(getattr(host_group, "layer_names", None) or ())
+        if not host_layer_names:
+            group_spec = get_group_layout(host_group)
+            if isinstance(group_spec, UniformTypeKVCacheSpecs):
+                host_layer_names = list(group_spec.kv_cache_specs)
+        if not host_layer_names:
+            if private_pools_enabled(self.kv_cache_config):
+                raise ValueError(
+                    "Sparse KV offload cannot resolve host-group layers for private KV pool geometry."
+                )
+            self.d2h_host_num_blocks = self.kv_cache_config.num_blocks
+            self._allocate_d2h_planner_state()
+            self._d2h_state_ready = True
+            return
+        layer_blocks = layer_pool_blocks(self.kv_cache_config)
+        legacy_fallback = None if private_pools_enabled(self.kv_cache_config) else self.kv_cache_config.num_blocks
+        host_block_counts = {
+            layer_pool_block(layer_blocks, layer_name, fallback=legacy_fallback) for layer_name in host_layer_names
+        }
+        if len(host_block_counts) != 1:
+            raise ValueError(
+                "Sparse KV offload requires one host-pool block count for host group "
+                f"{self.d2h_host_kv_cache_group_id}, got {sorted(host_block_counts)} for layers {host_layer_names}."
+            )
+        self.d2h_host_num_blocks = host_block_counts.pop()
         self._allocate_d2h_planner_state()
         self._d2h_state_ready = True
 
