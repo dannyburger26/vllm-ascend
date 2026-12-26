@@ -354,6 +354,34 @@ def test_private_pool_geometry_detects_layer_block_mismatch():
         pools.private_pool_geometry(config, layer_blocks={"layers.0": 4, "draft.0": 5})
 
 
+def test_private_pool_geometry_block_outermost_single_pool():
+    # BLHNC: block_stride = num_layers * page, layer_stride = page. The per-layer
+    # page length is layer_stride, not block_stride, so the last layer must not
+    # over-run the backing by (num_layers - 1) * page.
+    config = FakeConfig(
+        tensors=[FakeTensor(["a", "b"], pool_id=0, offset=0, layer_stride=4, block_stride=8, size=24)],
+        groups=[FakeGroup(["a", "b"])],
+        num_blocks=3,
+        pool_num_blocks_list=[3],
+    )
+    assert pools.private_pool_geometry(config) == {0: (0, 24)}
+
+
+def test_private_pool_geometry_block_outermost_disjoint_pools():
+    # Two block-outermost pools placed back-to-back; the second starts exactly
+    # where the first ends, so an over-counted page length would flag an overlap.
+    config = FakeConfig(
+        tensors=[
+            FakeTensor(["a", "b"], pool_id=0, offset=0, layer_stride=4, block_stride=8, size=48),
+            FakeTensor(["c"], pool_id=1, offset=24, layer_stride=4, block_stride=4, size=48),
+        ],
+        groups=[FakeGroup(["a", "b"]), FakeGroup(["c"])],
+        num_blocks=3,
+        pool_num_blocks_list=[3, 3],
+    )
+    assert pools.private_pool_geometry(config) == {0: (0, 24), 1: (24, 36)}
+
+
 def test_validate_registered_spans_accepts_full_coverage_and_rejects_holes():
     spans = {1000: [(1000, 1024), (1040, 1100)], 2000: [(2000, 2100)]}
     ranges = {1000: (1000, 1100), 2000: (2000, 2100)}
@@ -364,3 +392,42 @@ def test_validate_registered_spans_accepts_full_coverage_and_rejects_holes():
         pools.validate_registered_spans({3000: [(0, 1)]}, ranges)
     with pytest.raises(ValueError, match="invalid registration range"):
         pools.validate_registered_spans({1000: [(1000, 1001)]}, {1000: (1100, 1000)})
+
+
+def test_tensor_pool_blocks_resolves_device_layer_group_without_pool_id():
+    # A device tensor without pool_id resolves through its layer's group under
+    # private pools (mirrors upstream pool_id_for_tensor), never silently pool 0.
+    tensor_b = FakeTensor(["b"], pool_id=None)
+    config = FakeConfig(
+        tensors=[FakeTensor(["a"], pool_id=0), tensor_b],
+        groups=[FakeGroup(["a"]), FakeGroup(["b"])],
+        num_blocks=3,
+        pool_num_blocks_list=[3, 5],
+        with_num_blocks_of=False,
+    )
+    config.block_pool_ids = (0, 1)
+    assert pools.tensor_pool_blocks(config, tensor_b) == 5
+    # A layer absent from every group fails closed instead of defaulting to pool 0.
+    config.block_pool_ids = (0, 1, 2)
+    config.kv_cache_groups = [FakeGroup(["a"]), FakeGroup(["c"])]
+    with pytest.raises(ValueError, match="do not belong to any KV cache group"):
+        pools.tensor_pool_blocks(config, tensor_b)
+
+
+def test_private_pool_geometry_prefers_vllm_pool_id_resolver():
+    # geometry pool ids derive from pool_id_for_tensor (same resolver used by
+    # num_blocks_of) so blocks and pool ids cannot disagree for a device tensor
+    # that carries no explicit pool_id.
+    tensor_a = FakeTensor(["a"], pool_id=0, offset=0, layer_stride=12, block_stride=4, size=64)
+    tensor_b = FakeTensor(["b"], pool_id=None, offset=16, layer_stride=20, block_stride=4, size=64)
+    config = FakeConfig(
+        tensors=[tensor_a, tensor_b],
+        groups=[FakeGroup(["a"]), FakeGroup(["b"])],
+        num_blocks=3,
+        pool_num_blocks_list=[3, 5],
+        with_num_blocks_of=False,
+    )
+    config.block_pool_ids = (0, 1)
+    config.pool_id_for_tensor = lambda t: config.block_pool_ids[0 if "a" in t.layers else 1]
+    assert pools.tensor_pool_blocks(config, tensor_b) == 5
+    assert pools.private_pool_geometry(config) == {0: (0, 12), 1: (16, 36)}

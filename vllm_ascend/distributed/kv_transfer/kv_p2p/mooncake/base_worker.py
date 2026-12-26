@@ -462,6 +462,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         page_stride = next(iter(page_strides))
         if pool_blocks is not None and pool_blocks < 0:
             return None
+        if pool_blocks is None and private_pools_enabled(getattr(self, "kv_cache_config", None)):
+            raise ValueError(
+                "Shared page metadata requires an explicit per-layer pool block count "
+                "under private per-group KV pools; refusing the global num_blocks fallback."
+            )
         _pool_blocks = self.num_blocks if pool_blocks is None else pool_blocks
         if num_tensor_blocks <= 0 or page_stride <= 0 or _pool_blocks <= 0 or num_tensor_blocks % _pool_blocks:
             return None

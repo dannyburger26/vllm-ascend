@@ -160,6 +160,45 @@ def test_collect_register_regions_recovers_aligned_backing_before_view() -> None
     assert regions.lengths == [backing_size]
 
 
+def test_collect_register_regions_starts_at_storage_base_when_unaligned(monkeypatch) -> None:
+    # When the raw storage base is not 2MiB-aligned, registration must start at
+    # the earliest view (the storage base), not the aligned-up boundary, so the
+    # view is not later judged outside its own registered range. Pointers are
+    # pinned explicitly so the assertion does not depend on the allocator.
+    alignment = 2 * 1024 * 1024
+    storage_ptr = 0x1000  # deliberately not 2MiB-aligned
+    nbytes = 2 * alignment
+
+    cache = MagicMock()
+    cache.numel.return_value = nbytes
+    cache.data_ptr.return_value = storage_ptr
+    cache.element_size.return_value = 1
+    cache.shape = (nbytes,)
+    cache.stride.return_value = (1,)
+    storage = MagicMock()
+    storage.data_ptr.return_value = storage_ptr
+    storage.nbytes.return_value = nbytes
+    cache.untyped_storage.return_value = storage
+    monkeypatch.setattr(utils, "as_kv_cache_tensors", lambda c: (c,))
+
+    config = SimpleNamespace(
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                layers=["layer.0"],
+                layer_stride=nbytes,
+                block_stride=alignment,
+                offset=0,
+                size=nbytes,
+            )
+        ]
+    )
+
+    regions = collect_configured_register_regions(config, {"layer.0": cache})
+
+    assert regions.ptrs == [storage_ptr]
+    assert regions.lengths == [nbytes]
+
+
 def test_group_concurrent_contiguous_honors_byte_strides() -> None:
     src_groups, dst_groups = group_concurrent_contiguous(
         [1, 2, 4],

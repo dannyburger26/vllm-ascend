@@ -577,7 +577,20 @@ class SFAPDRD2HConsumerWorker:
             cpu_pool = self._cpu_pools[pool_idx]
             main_blocks = layer_pool_block(layer_blocks, mname)
             indexer_name = self._indexer_names[pool_idx]
-            indexer_blocks = layer_pool_block(layer_blocks, indexer_name) if indexer_name is not None else num_blocks
+            # Resolve the indexer block count only when an indexer cache actually
+            # exists (indexer_t / indexer_scale_t). A main-only SFA layer must
+            # not be rejected just because it has no indexer.
+            indexer_blocks: int | None = None
+            if indexer_t is not None or indexer_scale_t is not None:
+                if indexer_name is not None:
+                    indexer_blocks = layer_pool_block(layer_blocks, indexer_name)
+                elif private_pools_enabled(self.kv_cache_config):
+                    raise ValueError(
+                        f"SFA PD D-side requires a private-pool block count for the indexer "
+                        f"of main layer {mname!r}, but no indexer layer is configured."
+                    )
+                else:
+                    indexer_blocks = num_blocks
             if cpu_pool is not None:
                 k_cpu, v_cpu = cpu_pool
                 addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]

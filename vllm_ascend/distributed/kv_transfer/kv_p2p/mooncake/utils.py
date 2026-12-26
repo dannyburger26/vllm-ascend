@@ -338,21 +338,18 @@ def collect_configured_register_regions(
             aligned_start = (
                 (storage_key + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
             )
-            configured_end = aligned_start + tensor_config.size
-            views_fit_configured_range = all(
-                aligned_start <= cache.data_ptr()
-                and cache.data_ptr() + _get_tensor_span_nbytes(cache) <= configured_end
-                for cache in storage_caches
-            )
             # Register the full raw storage extent rather than the
             # `tensor_config.size`-bounded sub-range. A multi-group model
-            # (DSpark target + draft) can place one group's blocks past
-            # `configured_end`, failing the peer's local address validation
+            # (DSpark target + draft) can place one group's blocks past the
+            # config-bounded range, failing the peer's local address validation
             # ("Client memory verification failed, memory is not registered").
             # Over-registering is harmless; a missed range fails the read.
-            # Start from the aligned backing boundary: ``tensor_storage_key``
-            # is only a grouping key and may be unaligned.
-            merge_storage_range(storage_key, aligned_start, storage_end)
+            # Start from the earliest view (or the aligned boundary, whichever
+            # is lower): `tensor_storage_key` is only a grouping key and may be
+            # unaligned, so a view can begin below `aligned_start` and must not
+            # be judged outside the registered range.
+            register_start = min(aligned_start, min(cache.data_ptr() for cache in storage_caches))
+            merge_storage_range(storage_key, register_start, storage_end)
         else:
             # Some cache types initialize component tensors independently.
             # The config size cannot be applied to every storage, so register

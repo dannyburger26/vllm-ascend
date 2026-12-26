@@ -34,6 +34,24 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+import vllm.v1.kv_cache_interface as _kv_cache_interface
+
+# HiSparse page specs live in the raw KVCacheSpec hierarchy (not AttentionSpec),
+# so the mixed-precision scan below would otherwise let them pass. Resolve the
+# names that exist across vLLM revisions defensively (getattr, not a star import).
+_HISPARSE_PAGE_SPEC_TYPES: tuple[type, ...] = tuple(
+    getattr(_kv_cache_interface, name)
+    for name in ("HiSparsePageSpec", "HiSparseHotPageSpec", "HiSparseHotSpec", "HiSparseResidentSpec")
+    if isinstance(getattr(_kv_cache_interface, name, None), type)
+)
+
+try:
+    from vllm.v1.core.kv_cache_pool_planner import KVPlannerError
+except Exception:  # pragma: no cover - compatibility with pre-planner vLLM revisions
+    class KVPlannerError(ValueError):
+        """Fallback for vLLM revisions without the planner error type."""
+
+
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -49,6 +67,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.core.kv_cache_pools import (
     layer_pool_blocks,
+    private_pool_geometry,
     validate_private_pool_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -126,6 +145,7 @@ _PRIVATE_POOL_CONNECTORS = frozenset(
         "MooncakeConnectorV2",
         "MooncakePullConnector",
         "MooncakePushConnector",
+        "MooncakeSFACompatibleConnector",
         "SfaRemoteD2HConnector",
     }
 )
@@ -279,7 +299,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             # the rest instead of silently dropping an Ascend placement.
             reason = self._private_pool_unsupported_reason(vllm_config, kv_cache_groups)
             if reason is not None:
-                raise ValueError(
+                raise KVPlannerError(
                     f"VLLM_PER_GROUP_KV_POOLS private pools are not supported for this "
                     f"configuration: {reason}. Turn VLLM_PER_GROUP_KV_POOLS off."
                 )
@@ -302,10 +322,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.kv_cache_groups = kv_cache_groups
             validate_private_pool_config(config)
             layer_blocks = layer_pool_blocks(config)
+            pool_spans = private_pool_geometry(config)
             logger.info(
-                "Per-group KV pool geometry: pools=%s, resolved_layers=%d",
+                "Per-group KV pool geometry: pools=%s, resolved_layers=%d, spans=%s",
                 pool_num_blocks_list,
                 len(layer_blocks),
+                pool_spans,
             )
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
         if is_qsa_hisparse_enabled(vllm_config):
@@ -352,8 +374,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_qsa_hisparse_enabled(vllm_config) or _is_hisparse_enabled(vllm_config):
             return "HiSparse/QSA placements still assume the shared pool"
         from vllm_ascend.ascend_config import KVPPConfig
+        from vllm_ascend.device.device_config import is_310p
         from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
 
+        if is_310p():
+            return "310P cache allocation still sizes tensors from the global num_blocks"
         if KVPPConfig.from_vllm_config(vllm_config).size > 1:
             return "KVPP partitions layers across ranks with one global num_blocks"
         if is_c8_mxfp_kv_quant(vllm_config):
@@ -376,8 +401,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return "Qwen4 QSA cache layouts are built from the global num_blocks"
         if model_type == "gemma4_text":
             return "Gemma4 shared full/sliding attention overlay assumes one pool"
+        if model_type == "kimi_k31":
+            return "Kimi K3.1 paired-SFA cache layouts are not pool-aware yet"
         if not kv_cache_groups:
             return "no KV cache groups provided to validate KV cache specs"
+        if is_step5_groups(kv_cache_groups):
+            return "Step5 CSA tail-ring/summary by-size reuse layouts are not pool-aware yet"
         attention_precisions: set[tuple[object, object]] = set()
         for group in kv_cache_groups:
             specs = getattr(group, "kv_cache_specs", None)
@@ -394,12 +423,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     group_specs = ()
             if not group_specs:
                 return f"cannot inspect KV cache specs for group {group!r}; refusing private KV pools"
+            host_resident = bool(getattr(group, "host_resident", False))
             for spec in group_specs:
+                if isinstance(spec, _HISPARSE_PAGE_SPEC_TYPES):
+                    return f"{type(spec).__name__} HiSparse page layouts are not pool-aware yet"
                 if isinstance(spec, (MambaSpec, LegacyMambaSpec)):
                     return "Mamba/hybrid groups still require a shared pool and per-layer state accounting"
                 if isinstance(spec, (AscendPackedAttentionSpec, AscendIndexerKPoolTailSpec)):
                     return f"{type(spec).__name__} packed/pooled layouts are not pool-aware yet"
-                if isinstance(spec, AttentionSpec):
+                # Match upstream has_mixed_precision_kv_cache: host-resident
+                # groups do not contribute to the device attention precisions.
+                if not host_resident and isinstance(spec, AttentionSpec):
                     attention_precisions.add(
                         (getattr(spec, "dtype", None), getattr(spec, "kv_quant_mode", None))
                     )

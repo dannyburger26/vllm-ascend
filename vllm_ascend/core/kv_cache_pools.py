@@ -118,19 +118,54 @@ def _host_pool_id(kv_cache_config: Any) -> int:
     return len(pool_list) if pool_list is not None else 1
 
 
-def _tensor_pool_id(kv_cache_config: Any, tensor: Any) -> int:
-    pool_id = getattr(tensor, "pool_id", None)
-    if pool_id is None:
-        return _host_pool_id(kv_cache_config) if bool(getattr(tensor, "host_resident", False)) else 0
-    if isinstance(pool_id, bool):
-        raise ValueError(f"KV pool id must be a non-negative integer, got {pool_id!r}")
+def _as_non_negative_int(value: Any, what: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be a non-negative integer, got {value!r}")
     try:
-        pool_id = operator.index(pool_id)
+        result = operator.index(value)
     except TypeError as error:
-        raise ValueError(f"KV pool id must be a non-negative integer, got {pool_id!r}") from error
-    if pool_id < 0:
-        raise ValueError(f"KV pool id must be a non-negative integer, got {pool_id!r}")
-    return pool_id
+        raise ValueError(f"{what} must be a non-negative integer, got {value!r}") from error
+    if result < 0:
+        raise ValueError(f"{what} must be a non-negative integer, got {value!r}")
+    return result
+
+
+def _group_layer_names(group: Any) -> tuple[str, ...]:
+    names = getattr(group, "layer_names", None)
+    if names is not None:
+        return tuple(names)
+    specs = getattr(group, "kv_cache_specs", None)
+    return tuple(specs.keys()) if isinstance(specs, Mapping) else ()
+
+
+def _tensor_pool_id(kv_cache_config: Any, tensor: Any) -> int:
+    """Pool backing one ``KVCacheTensor``, resolved like upstream.
+
+    Prefer ``KVCacheConfig.pool_id_for_tensor`` so ``tensor_pool_blocks``
+    (which uses ``num_blocks_of``, itself built on ``pool_id_for_tensor``) and
+    this helper agree on the pool id. Without the upstream resolver, mirror its
+    rule: an explicit ``pool_id`` wins; otherwise a private-pool tensor resolves
+    through its first layer's group, and the legacy lane falls back to
+    ``int(host_resident)``.
+    """
+    resolver = getattr(kv_cache_config, "pool_id_for_tensor", None)
+    if callable(resolver):
+        return _as_non_negative_int(resolver(tensor), "KV pool id")
+    pool_id = getattr(tensor, "pool_id", None)
+    if pool_id is not None:
+        return _as_non_negative_int(pool_id, "KV pool id")
+    if private_pools_enabled(kv_cache_config):
+        layers = _tensor_layers(tensor)
+        if layers:
+            block_pool_ids = getattr(kv_cache_config, "block_pool_ids", None)
+            if block_pool_ids is not None:
+                for group_id, group in enumerate(getattr(kv_cache_config, "kv_cache_groups", ()) or ()):
+                    if any(layer in _group_layer_names(group) for layer in layers):
+                        return _as_non_negative_int(block_pool_ids[group_id], "KV pool id")
+                raise ValueError(
+                    f"KV cache tensor layers {layers[:3]!r} do not belong to any KV cache group."
+                )
+    return _host_pool_id(kv_cache_config) if bool(getattr(tensor, "host_resident", False)) else 0
 
 
 def tensor_pool_blocks(kv_cache_config: Any, tensor: Any) -> int:
@@ -143,10 +178,6 @@ def tensor_pool_blocks(kv_cache_config: Any, tensor: Any) -> int:
         host_blocks = getattr(kv_cache_config, "hisparse_host_num_blocks", None)
         if host_blocks is not None:
             return _as_positive_int(host_blocks, "host pool block count")
-        if private_pools_enabled(kv_cache_config) and callable(
-            getattr(kv_cache_config, "pool_num_blocks", None)
-        ):
-            return _pool_blocks_by_id(kv_cache_config, _host_pool_id(kv_cache_config))
         if private_pools_enabled(kv_cache_config):
             return _pool_blocks_by_id(kv_cache_config, _host_pool_id(kv_cache_config))
         return _as_positive_int(getattr(kv_cache_config, "num_blocks", None), "num_blocks")
@@ -344,12 +375,15 @@ def private_pool_geometry(
                     f"Layer {layer_name!r} maps to {mapped_blocks} pool blocks but its descriptor "
                     f"declares {blocks}."
                 )
-            page_size = page_sizes.get(layer_name) if page_sizes is not None else None
-            page_size = block_stride if page_size is None else _as_positive_int(
-                page_size, f"page size for layer {layer_name!r}"
-            )
+            if page_sizes is not None and layer_name in page_sizes:
+                page_len = _as_positive_int(page_sizes[layer_name], f"page size for layer {layer_name!r}")
+            else:
+                # One of the two strides is the per-layer page length for both
+                # supported layouts: layer-outermost has layer_stride = blocks *
+                # page, block-outermost has block_stride = num_layers * page.
+                page_len = min(layer_stride, block_stride) if layer_stride > 0 else block_stride
             start = offset + layer_index * layer_stride
-            end = start + (blocks - 1) * block_stride + page_size
+            end = start + (blocks - 1) * block_stride + page_len
             if end > size:
                 raise ValueError(
                     f"KV cache region for layer {layer_name!r} (pool {pool_id}) ends at byte {end}, "
