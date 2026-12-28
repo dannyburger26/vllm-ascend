@@ -122,6 +122,7 @@ def _load_module():
         "AscendDSparkSpeculator": FakeDSpark,
         "AscendMTPSpeculator": FakeMTP,
         "copy": __import__("copy").copy,
+        "get_ascend_config": lambda: NS(mtp1_dspark6=None),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_SOURCE), "exec"), ns)
     return ns, calls
