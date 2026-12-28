@@ -580,6 +580,9 @@ class NPUModelRunner(GPUModelRunner):
         # Draft attention has its own graph dispatch. Only target layers may
         # restrict target batches containing decode-like PD prompt tails.
         draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", ())
+        draft_layer_names = set(draft_layer_names) | set(
+            getattr(self.speculator, "extra_draft_attn_layer_names", ())
+        )
         return any(
             any(layer_name not in draft_layer_names for layer_name in group.layer_names)
             and getattr(group.get_metadata_builder(0), "flashmla_state", None) is not None
@@ -636,7 +639,11 @@ class NPUModelRunner(GPUModelRunner):
             max_metadata_reqs = (
                 self.pcp_manager.input_buffers.max_num_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
-            metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
+            metadata_groups = [
+                *self.attn_groups,
+                *getattr(self.speculator, "attn_groups", []),
+                *getattr(self.speculator, "extra_attn_groups", []),
+            ]
             initialize_kernel_block_table_buffers(
                 (group for groups in metadata_groups for group in groups),
                 max_metadata_reqs,
@@ -715,6 +722,9 @@ class NPUModelRunner(GPUModelRunner):
         # Only target-model layers determine whether FIA is in use. This flag
         # is used for adaptive verification handling.
         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
+        draft_layer_names = set(draft_layer_names) | set(
+            getattr(self.speculator, "extra_draft_attn_layer_names", ())
+        )
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
@@ -1604,7 +1614,14 @@ class NPUModelRunner(GPUModelRunner):
         if callable(initialize_cpu_lengths):
             initialize_cpu_lengths(self)
 
-        draft_backends = [group.backend for groups in getattr(self.speculator, "attn_groups", []) for group in groups]
+        draft_backends = [
+            group.backend
+            for groups in [
+                *getattr(self.speculator, "attn_groups", []),
+                *getattr(self.speculator, "extra_attn_groups", []),
+            ]
+            for group in groups
+        ]
         # FA3 consumes corrected device lengths. The full class name distinguishes
         # it from fa_v1 without importing the optional FA3 package.
         self._skip_fa3_cpu_length_sync = bool(draft_backends) and all(
