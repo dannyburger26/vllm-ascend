@@ -25,6 +25,8 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
 
@@ -83,7 +85,9 @@ def init_speculator(
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE
-    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
+    # ``getattr`` tolerates test stubs that replace ``_ASCEND_CONFIG`` with a
+    # SimpleNamespace lacking newer typed sub-config fields.
+    if getattr(get_ascend_config(), "mtp1_dspark6", None) is not None:
         if not speculative_config.use_dspark():
             raise ValueError("mtp1_dspark6 requires method=dspark")
         from .mtp1_dspark6 import AscendMTP1DSpark6

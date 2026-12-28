@@ -664,6 +664,24 @@ class ExpertOffloadConfig:
 
 
 @config
+class MTP1DSpark6MTPConfig:
+    """Options forwarded to the nested one-step MTP speculative config."""
+
+    max_model_len: int | None = Field(default=None, gt=0)
+
+
+@config
+class MTP1DSpark6Config:
+    """Configuration for the serial MTP1 + DSpark hybrid drafter.
+
+    Supplying ``additional_config.mtp1_dspark6 = {}`` enables the hybrid with
+    default options; unknown keys are rejected by pydantic.
+    """
+
+    mtp: MTP1DSpark6MTPConfig = dataclasses.field(default_factory=MTP1DSpark6MTPConfig)
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -910,6 +928,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    mtp1_dspark6: MTP1DSpark6Config | None = None
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2348,9 +2367,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
-        # Consumed by the speculator factory / hybrid implementation, not an
-        # AscendConfig field. Keep the user's dict intact for init_speculator.
-        "mtp1_dspark6",
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",

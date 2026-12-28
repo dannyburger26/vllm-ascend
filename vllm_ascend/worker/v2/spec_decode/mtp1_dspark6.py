@@ -8,6 +8,7 @@ from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
@@ -78,24 +79,12 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
     _speculator_name = "MTP1+DSpark6"
 
     def __init__(self, vllm_config, device):
-        opts = vllm_config.additional_config.get("mtp1_dspark6")
-        if not isinstance(opts, dict):
-            raise ValueError("additional_config.mtp1_dspark6 must be a JSON object")
-        opts = dict(opts)
-        parallel_flag = opts.pop("enable_parallel_draft", False)
-        if parallel_flag:
-            raise NotImplementedError("enable_parallel_draft is not ported to the 285B container yet")
-        if opts.pop("trace", None) is not None:
-            raise NotImplementedError("MTP/DSpark trace is not ported to the 285B container yet")
-        if opts.pop("enable_tree_mtp_dspark", None):
-            raise NotImplementedError("MTP/DSpark tree drafting is not ported to the 285B container yet")
-        if vllm_config.additional_config.get("enable_tree_mtp_dspark"):
-            raise NotImplementedError("enable_tree_mtp_dspark is not supported by this port")
-        mtp_opts = opts.pop("mtp", {})
-        if not isinstance(mtp_opts, dict):
-            raise ValueError("mtp1_dspark6.mtp must be a JSON object")
-        if opts:
-            raise ValueError(f"Unknown mtp1_dspark6 keys: {sorted(opts)}")
+        cfg = get_ascend_config().mtp1_dspark6
+        if cfg is None:
+            raise ValueError("mtp1_dspark6 is not enabled in additional_config")
+        mtp_opts: dict[str, int] = {}
+        if cfg.mtp.max_model_len is not None:
+            mtp_opts["max_model_len"] = cfg.mtp.max_model_len
 
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1:
