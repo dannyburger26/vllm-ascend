@@ -25,6 +25,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_pools import private_pools_enabled, validate_registered_spans
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     tensor_storage_key,
@@ -290,6 +291,7 @@ def collect_configured_register_regions(
 ) -> RegisterRegions:
     """Collect one registration range per configured backing storage."""
     ranges_by_storage: dict[int, tuple[int, int]] = {}
+    spans_by_storage: dict[int, list[tuple[int, int]]] = {}
     configured_tensor_count = 0
 
     def merge_storage_range(
@@ -319,6 +321,11 @@ def collect_configured_register_regions(
         for cache in cache_tensors:
             storage_key = tensor_storage_key(cache)
             caches_by_storage.setdefault(storage_key, []).append(cache)
+        for storage_key, storage_caches in caches_by_storage.items():
+            spans_by_storage.setdefault(storage_key, []).extend(
+                (cache.data_ptr(), cache.data_ptr() + _get_tensor_span_nbytes(cache))
+                for cache in storage_caches
+            )
 
         if len(caches_by_storage) == 1:
             # The model runner over-allocates by one alignment unit and returns
@@ -331,31 +338,28 @@ def collect_configured_register_regions(
             aligned_start = (
                 (storage_key + KV_CACHE_BUFFER_ALIGNMENT - 1) // KV_CACHE_BUFFER_ALIGNMENT * KV_CACHE_BUFFER_ALIGNMENT
             )
-            configured_end = aligned_start + tensor_config.size
-            views_fit_configured_range = all(
-                aligned_start <= cache.data_ptr()
-                and cache.data_ptr() + _get_tensor_span_nbytes(cache) <= configured_end
-                for cache in storage_caches
-            )
-            if configured_end <= storage_end and views_fit_configured_range:
-                merge_storage_range(
-                    storage_key,
-                    aligned_start,
-                    configured_end,
-                )
-            else:
-                # Cache types that allocate components independently do not
-                # expose the standardized shared backing. Register the actual
-                # allocation range instead.
-                register_start = min(cache.data_ptr() for cache in storage_caches)
-                if storage_end <= register_start:
-                    raise ValueError(f"Invalid KV cache storage range: start={register_start}, end={storage_end}.")
-                merge_storage_range(storage_key, register_start, storage_end)
+            # Register the full raw storage extent rather than the
+            # `tensor_config.size`-bounded sub-range. A multi-group model
+            # (DSpark target + draft) can place one group's blocks past the
+            # config-bounded range, failing the peer's local address validation
+            # ("Client memory verification failed, memory is not registered").
+            # Over-registering is harmless; a missed range fails the read.
+            # Start from the earliest view (or the aligned boundary, whichever
+            # is lower): `tensor_storage_key` is only a grouping key and may be
+            # unaligned, so a view can begin below `aligned_start` and must not
+            # be judged outside the registered range.
+            register_start = min(aligned_start, min(cache.data_ptr() for cache in storage_caches))
+            merge_storage_range(storage_key, register_start, storage_end)
         else:
             # Some cache types initialize component tensors independently.
             # The config size cannot be applied to every storage, so register
             # the actual range of each allocation.
             for storage_key, storage_caches in caches_by_storage.items():
+                # Components here are independently allocated, so each storage
+                # is owned by one cache and its view starts at the storage head
+                # (no shared-backing offset). Register from the earliest view
+                # pointer; aligning the raw key up would skip the allocation
+                # head of a small, unaligned tensor.
                 register_start = min(cache.data_ptr() for cache in storage_caches)
                 register_end = max(storage_key + _get_storage_nbytes(cache) for cache in storage_caches)
                 if register_end <= register_start:
@@ -366,6 +370,14 @@ def collect_configured_register_regions(
 
     if not ranges_by_storage:
         raise ValueError("KV cache config contains no registerable tensors.")
+    if private_pools_enabled(kv_cache_config):
+        # Private pools place group regions at non-zero offsets inside the
+        # backing storage; every view must fall inside the registered span.
+        validate_registered_spans(
+            spans_by_storage,
+            ranges_by_storage,
+            context="collect_configured_register_regions",
+        )
 
     ptrs = [region[0] for region in ranges_by_storage.values()]
     lengths = [region[1] - region[0] for region in ranges_by_storage.values()]

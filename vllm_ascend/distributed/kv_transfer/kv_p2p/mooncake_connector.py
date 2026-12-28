@@ -65,6 +65,12 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+    transfer_block_size_scale,
+)
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
@@ -2699,6 +2705,11 @@ class MooncakeConnectorWorker:
 
         self.num_blocks = self.kv_cache_config.num_blocks
         logger.info("num_blocks: %s", self.num_blocks)
+        # Per-group private pools: `num_blocks` is only the smallest pool, so
+        # `tensor_num_blocks // self.num_blocks` is not the kernel expansion
+        # factor for larger pools. Resolve each layer's own pool size once
+        # through the shared helper.
+        self._layer_pool_blocks = layer_pool_blocks(self.kv_cache_config)
         self.kv_caches = kv_caches
         # Maps each KV cache group to its serialized group spec and physical
         # layer indices: {group_id: (group_spec, [layer_idx0, layer_idx1, ...])}.
@@ -2733,7 +2744,15 @@ class MooncakeConnectorWorker:
             layer_idx = layer_name_to_idx[layer_name]
             for single_kv_cache in self._as_kv_cache_tuple(kv_cache_tuple):
                 tensor_num_blocks = single_kv_cache.shape[0]
-                block_size_scale = tensor_num_blocks // self.num_blocks
+                block_size_scale = transfer_block_size_scale(
+                    tensor_num_blocks,
+                    layer_pool_block(
+                        self._layer_pool_blocks,
+                        layer_name,
+                        fallback=None if private_pools_enabled(self.kv_cache_config) else self.num_blocks,
+                    ),
+                    layer_name=layer_name,
+                )
                 block_shape = single_kv_cache.shape[1:]
                 self.block_len_per_addr[layer_idx].append(single_kv_cache.element_size() * math.prod(block_shape))
                 self.block_stride_per_addr[layer_idx].append(single_kv_cache.stride(0) * single_kv_cache.element_size())
@@ -3342,7 +3361,7 @@ class MooncakeConnectorWorker:
                                     p_port_remote_list.append(p_port)
                             local_remote_block_port_mappings[d_port].append(p_port_remote_list)
 
-            logger.info(
+            logger.debug(
                 "p_node_cp_group_meta is:: %s. d_node_cp_group_meta is:: %s. "
                 "local_remote_block_port_mappings is:: %s. ",
                 p_node_cp_group_meta,

@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    transfer_block_size_scale,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -105,6 +110,7 @@ class DraftKVCacheMetadata:
 def build_draft_kv_metadata(kv_cache_config: Any, kv_caches: Mapping[str, Any]) -> dict[str, DraftKVCacheMetadata]:
     """Use loader-owned names; never infer draft ownership from layer numbers."""
     names = tuple(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
+    layer_blocks = layer_pool_blocks(kv_cache_config)
     groups = {
         name: (group_id, get_group_layout(group).block_size)
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
@@ -115,14 +121,15 @@ def build_draft_kv_metadata(kv_cache_config: Any, kv_caches: Mapping[str, Any]) 
         if name not in kv_caches or name not in groups:
             raise ValueError(f"Loaded DSpark cache {name} is missing from connector registration")
         group_id, block_size = groups[name]
+        pool_blocks = layer_pool_block(layer_blocks, name)
         cache = kv_caches[name]
         tensors = cache if isinstance(cache, (tuple, list)) else (cache,)
         tensors = tuple(tensor for tensor in tensors if tensor is not None and tensor.numel())
         strides, lengths, scales, shapes, dtypes, bases = [], [], [], [], [], []
         for tensor in tensors:
-            if tensor.ndim < 2 or tensor.shape[0] % kv_cache_config.num_blocks or not tensor[0].is_contiguous():
+            if tensor.ndim < 2 or not tensor[0].is_contiguous():
                 raise ValueError(f"DSpark cache {name} must expose contiguous inner kernel pages")
-            scale = tensor.shape[0] // kv_cache_config.num_blocks
+            scale = transfer_block_size_scale(tensor.shape[0], pool_blocks, layer_name=name)
             if scale * tensor.shape[1] != block_size:
                 raise ValueError(f"DSpark cache {name} does not cover one logical token block")
             bases.append(tensor.data_ptr())
@@ -134,7 +141,7 @@ def build_draft_kv_metadata(kv_cache_config: Any, kv_caches: Mapping[str, Any]) 
         result[name] = DraftKVCacheMetadata(
             group_id,
             block_size,
-            kv_cache_config.num_blocks,
+            pool_blocks,
             tuple(bases),
             tuple(strides),
             tuple(lengths),
