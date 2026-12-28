@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the serial MTP1 + DSpark MRV2 hybrid (no NPU imports)."""
+
+from __future__ import annotations
+
+import ast
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+import pytest
+import torch
+
+_SOURCE = (
+    Path(__file__).resolve().parents[3]
+    / "vllm_ascend/worker/v2/spec_decode/mtp1_dspark6.py"
+)
+
+
+def _load_module():
+    nodes = [
+        node
+        for node in ast.parse(_SOURCE.read_text()).body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+    ]
+    calls = []
+
+    class FakeSpeculativeConfig:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+            self.method = kwargs.get("method")
+            self.num_speculative_tokens = kwargs.get("num_speculative_tokens")
+            draft = NS(get_vocab_size=lambda: 17)
+            self.draft_model_config = draft
+
+    class FakeDSpark:
+        def __init__(self, vllm_config, device):
+            self.vllm_config = vllm_config
+            self.device = device
+            self.draft_model_config = NS(
+                hf_config=NS(
+                    markov_head_type="vanilla",
+                    sample_from_anchor=True,
+                    architectures=["DSparkDraftModel"],
+                )
+            )
+            self.speculative_config = NS(
+                draft_sample_method="greedy",
+                num_speculative_tokens=7,
+                rejection_sample_method="standard",
+                enable_adaptive_verification=False,
+                draft_model_config=self.draft_model_config,
+                prefill_context_kv_only=False,
+            )
+            self.num_speculative_steps = 7
+            self.num_query_per_req = 7
+            self.sample_from_anchor = True
+            self.draft_logits = None
+            self._draft_topk = None
+            self.enable_adaptive_verification = False
+            self.draft_attn_layer_names = {"d"}
+            self.draft_kv_cache_group_ids = [1]
+
+        def _markov_step(self, prev, hidden, state):
+            return self.model.markov_embed(prev), None
+
+        def _sample_logits(self, logits, idx_map, sample_pos, step, bias=None):
+            self.sample_logit_calls.append(
+                (idx_map.clone(), sample_pos.clone(), step)
+            )
+            return self.model.map_draft_to_target(logits.argmax(-1))
+
+        def propose(self, *args, **kwargs):
+            self._ds_first = None if self._first is None else self._first.clone()
+            self.calls.append(("dspark", args, kwargs))
+            return torch.zeros(args[0].num_reqs, self.num_speculative_steps, dtype=torch.long)
+
+        def load_model(self, target_model):
+            raise AssertionError("not used by this CPU check")
+
+        def set_attn(self, *args, **kwargs):
+            raise AssertionError("not used by this CPU check")
+
+    class FakeMTP:
+        def __init__(self, vllm_config, device):
+            self.vllm_config = vllm_config
+            self.device = device
+            self.draft_attn_layer_names = {"m"}
+            self.hidden_states = torch.zeros(10, 8)
+
+        def propose(self, *args, **kwargs):
+            meta, slots = args[1], args[2]
+            # Keep only MTP-owned metadata/slots.
+            assert set(meta) == set(slots) == {"m"}
+            n = args[0].num_reqs
+            return torch.arange(n).view(n, 1) + 8
+
+        def load_model(self, target_model):
+            pass
+
+        def set_attn(self, *args, **kwargs):
+            pass
+
+        def update_max_model_len(self, value):
+            pass
+
+        def free_unused_weights(self, target_model):
+            pass
+
+        def prepare_propose(self, *args, **kwargs):
+            pass
+
+        def init_cudagraph_manager(self, mode):
+            pass
+
+    ns = {
+        "torch": torch,
+        "logger": NS(info=lambda *args: None),
+        "set_current_vllm_config": lambda *args, **kwargs: nullcontext(),
+        "SpeculativeConfig": FakeSpeculativeConfig,
+        "CUDAGraphMode": NS(NONE="none"),
+        "AscendDSparkSpeculator": FakeDSpark,
+        "AscendMTPSpeculator": FakeMTP,
+        "copy": __import__("copy").copy,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_SOURCE), "exec"), ns)
+    return ns, calls
+
+
+NS_MODULE, MTP_CONFIG_CALLS = _load_module()
+module = NS(**NS_MODULE)
+
+
+def test_make_mtp_config_does_not_mutate_outer_config():
+    outer = NS(
+        additional_config={"mtp1_dspark6": {"mtp": {"max_model_len": 8192}}, "enable_cpu_binding": True},
+        model_config=NS(get_vocab_size=lambda: 17),
+        parallel_config=NS(),
+    )
+    mtp = module.make_mtp_config(outer, {"max_model_len": 8192})
+    assert outer.additional_config["mtp1_dspark6"] == {"mtp": {"max_model_len": 8192}}
+    assert "mtp1_dspark6" not in mtp.additional_config
+    assert mtp.additional_config["enable_cpu_binding"] is True
+    call = MTP_CONFIG_CALLS[-1]
+    assert call["method"] == "mtp"
+    assert call["num_speculative_tokens"] == 1
+    assert call["target_model_config"] is outer.model_config
+    assert call["target_parallel_config"] is outer.parallel_config
+    with pytest.raises(ValueError, match="Only one native MTP token"):
+        module.make_mtp_config(outer, {"num_speculative_tokens": 2})
+
+
+def test_draft_groups_partition():
+    config = NS(kv_cache_groups=[NS(layer_names=["target", "m"]), NS(layer_names=["d", "d2"])])
+    assert module.draft_groups(config, {"d", "d2"}, {"m"}) == {"m": 0, "d": 1, "d2": 1}
+    with pytest.raises(ValueError, match="overlapping"):
+        module.draft_groups(config, {"m"}, {"m"})
+    with pytest.raises(ValueError, match="Missing"):
+        module.draft_groups(config, {"other"}, {"m"})
+
+
+class Head:
+    def __init__(self):
+        self.markov_inputs = []
+
+    def compute_draft_logits(self, hidden):
+        # [N, V], one row per query position.
+        return hidden
+
+    def markov_embed(self, prev):
+        self.markov_inputs.append(prev.clone())
+        return prev
+
+    def markov_bias(self, prev):
+        return 10.0 * torch.nn.functional.one_hot((prev + 1) % 13, 13)
+
+    def map_draft_to_target(self, ids):
+        return ids
+
+
+def make_obj(k=7):
+    cls = module.AscendMTP1DSpark6
+    obj = object.__new__(cls)
+    obj.model = Head()
+    obj.draft_tokens = torch.full((2, k), -1, dtype=torch.long)
+    obj.sample_indices = torch.arange(2 * k)
+    obj.sample_idx_mapping = torch.arange(2 * k, dtype=torch.long) + 100
+    obj.sample_pos = torch.arange(k, k + 2 * k)
+    obj.num_speculative_steps = k
+    obj.num_query_per_req = k
+    obj.draft_logits = None
+    obj._draft_topk = None
+    obj.use_confidence_head = False
+    obj._first = torch.tensor([8, 11])
+    obj._hidden = torch.nn.functional.one_hot(torch.arange(2 * k) % 13, 13).float()
+    obj.calls = []
+    obj.sample_logit_calls = []
+    obj._ds_first = None
+    return obj
+
+
+def test_sample_sequential_starts_chain_from_mtp_token():
+    obj = make_obj()
+    obj._sample_sequential(2, obj._hidden)
+    first = torch.tensor([8, 11])
+    assert torch.equal(obj.draft_tokens[:, 0], first)
+    prev = first
+    for i in range(1, 7):
+        logits = obj._hidden.view(2, 7, 13)[:, i]
+        expected = (logits + obj.model.markov_bias(prev)).argmax(-1)
+        assert torch.equal(obj.draft_tokens[:, i], expected)
+        assert torch.equal(obj.model.markov_inputs[i - 1], prev)
+        idx_map, sample_pos, step = obj.sample_logit_calls[i - 1]
+        assert step == i
+        assert torch.equal(idx_map, obj.sample_idx_mapping.view(2, 7)[:, i])
+        assert torch.equal(sample_pos, obj.sample_pos.view(2, 7)[:, i])
+        prev = expected
+
+
+def test_sample_sequential_missing_mtp_rejected():
+    obj = make_obj()
+    obj._first = None
+    with pytest.raises(RuntimeError, match="Missing MTP proposal"):
+        obj._sample_sequential(2, obj._hidden)
+
+
+def test_propose_runs_mtp_first_then_dspark_and_cleans_state():
+    cls = module.AscendMTP1DSpark6
+    obj = object.__new__(cls)
+    obj.model = None
+    obj.num_speculative_steps = 7
+    obj._reported = True
+    obj.mtp = NS(
+        propose=lambda *args, **kwargs: (
+            obj.calls.append(("mtp", args, kwargs)) or torch.tensor([[8], [11]])
+        ),
+        draft_attn_layer_names={"m"},
+        hidden_states=torch.zeros(10, 8),
+    )
+    obj.calls = []
+    # FakeDSpark.propose records the call and checks _first while it is live.
+    obj.vllm_config = None
+    input_batch = NS(num_reqs=2)
+    attn = {"m": object(), "d": object()}
+    slots = {"m": torch.zeros(2), "d": torch.ones(2)}
+    hidden = torch.zeros(2, 8)
+    aux = [torch.zeros(2, 8)]
+    obj.propose(
+        input_batch,
+        attn,
+        slots,
+        hidden,
+        aux,
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int64),
+        torch.zeros(2),
+        torch.zeros(2, dtype=torch.int64),
+    )
+    assert [c[0] for c in obj.calls] == ["mtp", "dspark"]
+    mtp_args = obj.calls[0][1]
+    assert set(mtp_args[1]) == {"m"} and set(mtp_args[2]) == {"m"}
+    assert mtp_args[1]["m"] is not attn["m"]
+    assert mtp_args[2]["m"] is slots["m"]
+    assert obj.calls[0][2]["num_speculative_tokens"] == 1
+    assert obj.calls[1][1][1] is attn and obj.calls[1][1][2] is slots
+    assert obj._ds_first is not None and torch.equal(obj._ds_first, torch.tensor([8, 11]))
+    assert obj._first is None

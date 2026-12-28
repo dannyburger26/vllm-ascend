@@ -83,6 +83,12 @@ def init_speculator(
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE
+    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
+        if not speculative_config.use_dspark():
+            raise ValueError("mtp1_dspark6 requires method=dspark")
+        from .mtp1_dspark6 import AscendMTP1DSpark6
+
+        return AscendMTP1DSpark6(vllm_config, device)
 
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class
