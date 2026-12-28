@@ -69,6 +69,11 @@ def draft_groups(kv_cache_config, ds, mtp):
     return groups
 
 
+def attn_group_ids(attn_groups):
+    """KV cache group ids that own at least one draft attention layer."""
+    return {gid for gid, groups in enumerate(attn_groups) if groups}
+
+
 class AscendMTP1DSpark6(AscendDSparkSpeculator):
     """MTP proposes d0; DSpark keeps its B7 logits and Markov chain d1..dK.
 
@@ -79,7 +84,9 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
     _speculator_name = "MTP1+DSpark6"
 
     def __init__(self, vllm_config, device):
-        cfg = get_ascend_config().mtp1_dspark6
+        # ``getattr`` mirrors the speculator factory and tolerates test stubs
+        # that replace the Ascend config singleton with a partial namespace.
+        cfg = getattr(get_ascend_config(), "mtp1_dspark6", None)
         if cfg is None:
             raise ValueError("mtp1_dspark6 is not enabled in additional_config")
         mtp_opts: dict[str, int] = {}
@@ -225,7 +232,7 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
             )
         if set(self.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in ds}:
             raise RuntimeError("DSpark KV group routing mismatch")
-        if set(self.mtp.draft_kv_cache_group_ids) != {self.cache_groups[name] for name in mtp}:
+        if attn_group_ids(self.mtp.attn_groups) != {self.cache_groups[name] for name in mtp}:
             raise RuntimeError("MTP KV group routing mismatch")
         logger.info("Hybrid KV groups: %s", self.cache_groups)
 

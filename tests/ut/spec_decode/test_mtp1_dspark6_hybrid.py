@@ -79,7 +79,9 @@ def _load_module():
             raise AssertionError("not used by this CPU check")
 
         def set_attn(self, *args, **kwargs):
-            raise AssertionError("not used by this CPU check")
+            self.set_attn_args = (args, kwargs)
+            if len(args) > 2:
+                self.block_tables = args[2]
 
     class FakeMTP:
         def __init__(self, vllm_config, device):
@@ -99,7 +101,7 @@ def _load_module():
             pass
 
         def set_attn(self, *args, **kwargs):
-            pass
+            self.set_attn_args = (args, kwargs)
 
         def update_max_model_len(self, value):
             pass
@@ -158,6 +160,30 @@ def test_draft_groups_partition():
         module.draft_groups(config, {"m"}, {"m"})
     with pytest.raises(ValueError, match="Missing"):
         module.draft_groups(config, {"other"}, {"m"})
+
+
+def test_attn_group_ids_and_set_attn_route_mtp_groups():
+    assert module.attn_group_ids([[object()], [], [object()]]) == {0, 2}
+
+    cls = module.AscendMTP1DSpark6
+    obj = object.__new__(cls)
+    obj.draft_attn_layer_names = {"d"}
+    obj.draft_kv_cache_group_ids = [1]
+    obj.mtp_config = None
+    obj.mtp = NS(
+        draft_attn_layer_names={"m"},
+        attn_groups=[[object()], []],
+    )
+    obj.mtp.set_attn = lambda *args, **kwargs: None
+    kv_cache_config = NS(
+        kv_cache_groups=[NS(layer_names=["target", "m"]), NS(layer_names=["d"])]
+    )
+    block_tables = NS(slot_mappings=torch.zeros(2, 4, dtype=torch.long))
+    obj.set_attn(NS(), kv_cache_config, block_tables, NS(), [])
+    assert obj.cache_groups == {"m": 0, "d": 1}
+    # DSpark gets a private slot buffer; the scheduler table stays untouched.
+    assert obj.block_tables.slot_mappings.tolist() == [[-1] * 4, [-1] * 4]
+    assert block_tables.slot_mappings.tolist() == [[0] * 4, [0] * 4]
 
 
 class Head:
