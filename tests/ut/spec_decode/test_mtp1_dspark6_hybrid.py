@@ -298,6 +298,28 @@ def test_capture_runs_mtp_before_dspark_and_keeps_first_buffer():
     assert not obj._first_valid
 
 
+def test_init_cudagraph_manager_independent_draft_switches():
+    cls = module.AscendMTP1DSpark6
+    cases = (
+        (False, True, "none", "full_decode_only"),
+        (True, False, "full_decode_only", "none"),
+        (False, False, "none", "none"),
+    )
+    for dspark_on, mtp_on, expect_dspark, expect_mtp in cases:
+        obj = object.__new__(cls)
+        obj._dspark_cudagraph = dspark_on
+        obj._mtp_cudagraph = mtp_on
+        obj.update_stream = "target-stream"
+        obj.vllm_config = NS(
+            uniform_decode_query_len=8,
+            get_decode_cudagraph_query_lens=lambda q: {q: 32},
+        )
+        obj.mtp = NS(init_cudagraph_manager=lambda mode: setattr(obj.mtp, "cudagraph_mode", mode))
+        obj.init_cudagraph_manager("full_decode_only")
+        assert obj.cudagraph_mode == expect_dspark
+        assert obj.mtp.cudagraph_mode == expect_mtp
+
+
 def test_propose_runs_mtp_first_then_dspark_and_cleans_state():
     cls = module.AscendMTP1DSpark6
     obj = object.__new__(cls)

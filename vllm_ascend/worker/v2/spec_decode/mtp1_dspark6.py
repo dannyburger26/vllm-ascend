@@ -5,6 +5,7 @@ from copy import copy
 
 import torch
 from vllm.config import SpeculativeConfig, set_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -96,6 +97,8 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
         cfg = getattr(get_ascend_config(), "mtp1_dspark6", None)
         if cfg is None:
             raise ValueError("mtp1_dspark6 is not enabled in additional_config")
+        self._dspark_cudagraph = getattr(cfg, "dspark_cudagraph", True)
+        self._mtp_cudagraph = getattr(cfg, "mtp_cudagraph", True)
         mtp_opts: dict[str, int] = {}
         if cfg.mtp.max_model_len is not None:
             mtp_opts["max_model_len"] = cfg.mtp.max_model_len
@@ -269,7 +272,15 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
             self.mtp.prepare_propose(input_batch, num_sampled, num_rejected, sampler)
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        super().init_cudagraph_manager(cudagraph_mode)
+        dspark_mode = cudagraph_mode if getattr(self, "_dspark_cudagraph", True) else CUDAGraphMode.NONE
+        mtp_mode = cudagraph_mode if getattr(self, "_mtp_cudagraph", True) else CUDAGraphMode.NONE
+        logger.info(
+            "MTP1+DSpark6 cudagraph: target=%s dspark=%s mtp=%s",
+            cudagraph_mode,
+            dspark_mode,
+            mtp_mode,
+        )
+        super().init_cudagraph_manager(dspark_mode)
         if hasattr(self, "mtp"):
             self.mtp.update_stream = getattr(self, "update_stream", None)
             # The MTP sidecar consumes the target's K+1-token decode batch, so
@@ -277,7 +288,7 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
             self.mtp._prefill_cudagraph_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(
                 self.vllm_config.uniform_decode_query_len
             )
-            self.mtp.init_cudagraph_manager(cudagraph_mode)
+            self.mtp.init_cudagraph_manager(mtp_mode)
 
     def capture(self):
         # MTP proposes d0 before DSpark runs.  Capture its one-step graph first,

@@ -679,6 +679,14 @@ class MTP1DSpark6Config:
     """
 
     mtp: MTP1DSpark6MTPConfig = dataclasses.field(default_factory=MTP1DSpark6MTPConfig)
+    dspark_cudagraph: bool = Field(
+        default=True,
+        description="Capture/replay the DSpark draft query graph (target graph mode is independent).",
+    )
+    mtp_cudagraph: bool = Field(
+        default=True,
+        description="Capture/replay the one-step MTP sidecar prefill graph (target graph mode is independent).",
+    )
 
 
 @config
