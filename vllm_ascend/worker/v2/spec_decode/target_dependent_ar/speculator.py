@@ -38,6 +38,9 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
+    speculator as target_dependent_ar_speculator,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -240,7 +243,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 self.vllm_config.uniform_decode_query_len
             )
         with mrv2_draft_routing_context(self.draft_vllm_config):
-            self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
+            # Resolve at call time: vllm-ascend patches the upstream module's
+            # SpeculatorCudaGraphManager to AutoRegressiveAclGraphManager.
+            self.prefill_cudagraph_manager = target_dependent_ar_speculator.SpeculatorCudaGraphManager(
                 self.vllm_config,
                 self.device,
                 cudagraph_mode,

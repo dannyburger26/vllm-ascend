@@ -115,6 +115,8 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
                 raise NotImplementedError("SFA RD2H DSpark PD is not supported by the hybrid port yet")
 
         super().__init__(vllm_config, device)
+        if getattr(self, "context_kv_only", False):
+            raise ValueError("MTP1+DSpark6 does not support prefill_context_kv_only")
 
         # The DSpark query graph captures reads from this buffer.  It must be
         # allocated before capture and updated in place; never rebind it.
@@ -255,6 +257,11 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
         super().free_unused_weights(target_model)
         if hasattr(self, "mtp"):
             self.mtp.free_unused_weights(target_model)
+
+    def shutdown(self):
+        super().shutdown()
+        if hasattr(self, "mtp"):
+            self.mtp.shutdown()
 
     def prepare_propose(self, input_batch, num_sampled, num_rejected, sampler):
         super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)

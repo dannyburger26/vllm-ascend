@@ -228,6 +228,7 @@ def make_obj(k=7):
     obj._draft_topk = None
     obj.use_confidence_head = False
     obj._first = torch.tensor([8, 11])
+    obj._first_valid = True
     obj._hidden = torch.nn.functional.one_hot(torch.arange(2 * k) % 13, 13).float()
     obj.calls = []
     obj.sample_logit_calls = []
@@ -256,6 +257,14 @@ def test_sample_sequential_starts_chain_from_mtp_token():
 def test_sample_sequential_missing_mtp_rejected():
     obj = make_obj()
     obj._first = None
+    obj._first_valid = False
+    with pytest.raises(RuntimeError, match="Missing MTP proposal"):
+        obj._sample_sequential(2, obj._hidden)
+
+
+def test_sample_sequential_requires_valid_first_flag():
+    obj = make_obj()
+    obj._first_valid = False
     with pytest.raises(RuntimeError, match="Missing MTP proposal"):
         obj._sample_sequential(2, obj._hidden)
 
