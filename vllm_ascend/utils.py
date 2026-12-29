@@ -88,6 +88,7 @@ SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME = "sleep_lifecycle_anchor"
 SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE = 1
 _IS_MOE_MODEL = None
 _IS_DRAFTER_MOE_MODEL = None
+_DRAFTER_MOE_MODEL_CACHE: dict[int, bool] = {}
 _IS_VL_MODEL = None
 _HAS_ROPE = None
 _ATNN_CALCULATION_STREAM = None
@@ -1324,27 +1325,41 @@ def is_moe_model(vllm_config: VllmConfig):
 
 
 def is_drafter_moe_model(vllm_config: VllmConfig):
-    """Checks if the drafter model is a MoE model by config"""
+    """Checks if the drafter model is a MoE model by config.
+
+    A hybrid speculator can own more than one draft model (for example a
+    dense DSpark drafter plus a MoE MTP sidecar).  Cache per draft model config
+    instead of keeping one process-global answer, which would make the second
+    drafter inherit the first one's identity.
+    """
     global _IS_DRAFTER_MOE_MODEL
     if _IS_DRAFTER_MOE_MODEL is None:
-        speculative_config = vllm_config.speculative_config
-        if speculative_config.method == "extract_hidden_states":
-            # The extract_hidden_states drafter is a cache-only attention layer
-            # (never MoE), but its hf_config is copied from the possibly-MoE
-            # target, so the expert-key scan below would misclassify it. Skip
-            # the scan to keep the drafter DP sync free of a spurious
-            # all_reduce that idle DP ranks never match.
-            _IS_DRAFTER_MOE_MODEL = False
-            return _IS_DRAFTER_MOE_MODEL
-        model_configs = speculative_config.draft_model_config.hf_text_config.to_dict()
-        _IS_DRAFTER_MOE_MODEL = _is_contain_expert(model_configs)
-        if not model_configs or not model_configs.get("architectures"):
-            return _IS_DRAFTER_MOE_MODEL
-        if "Eagle3DeepseekV2ForCausalLM" in model_configs["architectures"]:
-            _IS_DRAFTER_MOE_MODEL = False
-        if "Step3p5MTP" in model_configs["architectures"]:
-            _IS_DRAFTER_MOE_MODEL = False
-    return _IS_DRAFTER_MOE_MODEL
+        # Preserve the existing test hook that resets the legacy global.
+        _DRAFTER_MOE_MODEL_CACHE.clear()
+    speculative_config = vllm_config.speculative_config
+    draft_model_config = speculative_config.draft_model_config
+    key = id(draft_model_config)
+    if key in _DRAFTER_MOE_MODEL_CACHE:
+        _IS_DRAFTER_MOE_MODEL = _DRAFTER_MOE_MODEL_CACHE[key]
+        return _DRAFTER_MOE_MODEL_CACHE[key]
+    if speculative_config.method == "extract_hidden_states":
+        # The extract_hidden_states drafter is a cache-only attention layer
+        # (never MoE), but its hf_config is copied from the possibly-MoE
+        # target, so the expert-key scan below would misclassify it. Skip
+        # the scan to keep the drafter DP sync free of a spurious
+        # all_reduce that idle DP ranks never match.
+        result = False
+    else:
+        model_configs = draft_model_config.hf_text_config.to_dict()
+        result = _is_contain_expert(model_configs)
+        if model_configs and model_configs.get("architectures"):
+            if "Eagle3DeepseekV2ForCausalLM" in model_configs["architectures"]:
+                result = False
+            if "Step3p5MTP" in model_configs["architectures"]:
+                result = False
+    _DRAFTER_MOE_MODEL_CACHE[key] = result
+    _IS_DRAFTER_MOE_MODEL = result
+    return result
 
 
 def _is_contain_expert(config: Any):
