@@ -41,6 +41,18 @@ def make_mtp_config(config, options):
     ):
         spec.setdefault("enforce_eager", True)
     mtp = copy(config)
+    # The outer config may have been resolved from the deprecated
+    # ``cudagraph_capture_sizes`` (as the 285B PD template does).  MTP's own
+    # SpeculativeConfig has a different query width, so re-validating the
+    # shared CompilationConfig with both legacy and split sizes would reject
+    # the resolved sizes.  Give the sidecar a private CompilationConfig with
+    # only the split sizes; the target keeps its legacy fields untouched.
+    compilation_config = getattr(config, "compilation_config", None)
+    if compilation_config is not None:
+        mtp_compilation = copy(compilation_config)
+        mtp_compilation.cudagraph_capture_sizes = None
+        mtp_compilation.max_cudagraph_capture_size = None
+        mtp.compilation_config = mtp_compilation
     mtp.additional_config = dict(config.additional_config or {})
     mtp.additional_config.pop("mtp1_dspark6", None)
     mtp.additional_config.pop("enable_tree_mtp_dspark", None)

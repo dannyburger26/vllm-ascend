@@ -162,6 +162,29 @@ def test_make_mtp_config_does_not_mutate_outer_config():
         module.make_mtp_config(outer, {"num_speculative_tokens": 2})
 
 
+def test_make_mtp_config_clears_legacy_cudagraph_sizes_on_private_copy():
+    compilation = NS(
+        cudagraph_capture_sizes=[7, 8, 14],
+        max_cudagraph_capture_size=14,
+        decode_cudagraph_capture_request_sizes=[1, 2],
+        prefill_cudagraph_capture_token_sizes=[7, 8, 14],
+    )
+    outer = NS(
+        additional_config={},
+        model_config=NS(get_vocab_size=lambda: 17),
+        parallel_config=NS(),
+        compilation_config=compilation,
+    )
+    mtp = module.make_mtp_config(outer, {})
+    assert mtp.compilation_config is not compilation
+    assert mtp.compilation_config.cudagraph_capture_sizes is None
+    assert mtp.compilation_config.max_cudagraph_capture_size is None
+    assert mtp.compilation_config.decode_cudagraph_capture_request_sizes == [1, 2]
+    # The target's resolved legacy fields must remain untouched.
+    assert compilation.cudagraph_capture_sizes == [7, 8, 14]
+    assert compilation.max_cudagraph_capture_size == 14
+
+
 def test_draft_groups_partition():
     config = NS(kv_cache_groups=[NS(layer_names=["target", "m"]), NS(layer_names=["d", "d2"])])
     assert module.draft_groups(config, {"d", "d2"}, {"m"}) == {"m": 0, "d": 1, "d2": 1}
