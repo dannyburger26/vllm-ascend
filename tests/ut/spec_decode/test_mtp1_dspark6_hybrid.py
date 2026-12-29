@@ -75,6 +75,12 @@ def _load_module():
             self.calls.append(("dspark", args, kwargs))
             return torch.zeros(args[0].num_reqs, self.num_speculative_steps, dtype=torch.long)
 
+        def init_cudagraph_manager(self, mode):
+            self.cudagraph_mode = mode
+
+        def capture(self):
+            self.capture_calls.append(("dspark", self._first_valid))
+
         def load_model(self, target_model):
             raise AssertionError("not used by this CPU check")
 
@@ -113,7 +119,10 @@ def _load_module():
             pass
 
         def init_cudagraph_manager(self, mode):
-            pass
+            self.cudagraph_mode = mode
+
+        def capture(self):
+            self.capture_calls.append(("mtp", self._first_valid))
 
     ns = {
         "torch": torch,
@@ -251,12 +260,43 @@ def test_sample_sequential_missing_mtp_rejected():
         obj._sample_sequential(2, obj._hidden)
 
 
+def test_init_cudagraph_manager_accepts_full_graph_and_shapes_mtp():
+    cls = module.AscendMTP1DSpark6
+    obj = object.__new__(cls)
+    obj.update_stream = "target-stream"
+    obj.vllm_config = NS(
+        uniform_decode_query_len=8,
+        get_decode_cudagraph_query_lens=lambda q: {q: 32},
+    )
+    obj.mtp = NS(init_cudagraph_manager=lambda mode: setattr(obj.mtp, "cudagraph_mode", mode))
+    obj.init_cudagraph_manager("full_decode_only")
+    assert obj.cudagraph_mode == "full_decode_only"
+    assert obj.mtp.cudagraph_mode == "full_decode_only"
+    assert obj.mtp.update_stream == "target-stream"
+    # MTP consumes the target's 8-token decode batch, not its own 2-token shape.
+    assert obj.mtp._prefill_cudagraph_query_lens == {8: 32}
+
+
+def test_capture_runs_mtp_before_dspark_and_keeps_first_buffer():
+    cls = module.AscendMTP1DSpark6
+    obj = object.__new__(cls)
+    obj._first = torch.zeros(2, dtype=torch.long)
+    obj._first_valid = False
+    obj.capture_calls = []
+    obj.mtp = NS(capture=lambda: obj.capture_calls.append(("mtp", obj._first_valid)))
+    obj.capture()
+    assert obj.capture_calls == [("mtp", False), ("dspark", True)]
+    assert not obj._first_valid
+
+
 def test_propose_runs_mtp_first_then_dspark_and_cleans_state():
     cls = module.AscendMTP1DSpark6
     obj = object.__new__(cls)
     obj.model = None
     obj.num_speculative_steps = 7
     obj._reported = True
+    obj._first = torch.zeros(2, dtype=torch.long)
+    obj._first_valid = False
     obj.mtp = NS(
         propose=lambda *args, **kwargs: (
             obj.calls.append(("mtp", args, kwargs)) or torch.tensor([[8], [11]])
@@ -293,4 +333,5 @@ def test_propose_runs_mtp_first_then_dspark_and_cleans_state():
     assert obj.calls[0][2]["num_speculative_tokens"] == 1
     assert obj.calls[1][1][1] is attn and obj.calls[1][1][2] is slots
     assert obj._ds_first is not None and torch.equal(obj._ds_first, torch.tensor([8, 11]))
-    assert obj._first is None
+    assert torch.equal(obj._first, torch.tensor([8, 11]))
+    assert not obj._first_valid

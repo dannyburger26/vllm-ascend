@@ -35,6 +35,9 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+    AutoRegressiveSpeculator,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -227,8 +230,24 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
+        # A sidecar speculator can consume a target-width batch whose query
+        # length is wider than its own speculative config (e.g. MTP1 inside
+        # MTP1+DSpark6 consumes the target's K+1 token decode batch).  Let the
+        # owner override the prefill graph shapes so those replays are captured.
+        prefill_query_lens = getattr(self, "_prefill_cudagraph_query_lens", None)
+        if prefill_query_lens is None:
+            prefill_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(
+                self.vllm_config.uniform_decode_query_len
+            )
         with mrv2_draft_routing_context(self.draft_vllm_config):
-            super().init_cudagraph_manager(cudagraph_mode)
+            self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
+                self.vllm_config,
+                self.device,
+                cudagraph_mode,
+                prefill_query_lens,
+                varlen_decode=self.enable_adaptive_verification,
+            )
+            AutoRegressiveSpeculator.init_cudagraph_manager(self, cudagraph_mode)
         assert self.prefill_cudagraph_manager is not None
         assert self.decode_cudagraph_manager is not None
         # The Ascend graph managers are patched onto the upstream module and

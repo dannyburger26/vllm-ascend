@@ -5,7 +5,6 @@ from copy import copy
 
 import torch
 from vllm.config import SpeculativeConfig, set_current_vllm_config
-from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -35,6 +34,11 @@ def make_mtp_config(config, options):
         raise ValueError("Only one native MTP token is supported")
     if spec.get("draft_sample_method", "greedy") != "greedy":
         raise ValueError("MTP must use greedy proposals")
+    outer_spec = getattr(config, "speculative_config", None)
+    if getattr(outer_spec, "enforce_eager", None) or getattr(
+        getattr(config, "model_config", None), "enforce_eager", False
+    ):
+        spec.setdefault("enforce_eager", True)
     mtp = copy(config)
     mtp.additional_config = dict(config.additional_config or {})
     mtp.additional_config.pop("mtp1_dspark6", None)
@@ -77,8 +81,11 @@ def attn_group_ids(attn_groups):
 class AscendMTP1DSpark6(AscendDSparkSpeculator):
     """MTP proposes d0; DSpark keeps its B7 logits and Markov chain d1..dK.
 
-    This first 285B port is deliberately serial and eager-only. The optional
-    29B tree/dual-stream/aligned-greedy paths are not ported yet.
+    The MTP token is produced by a one-step sidecar before the DSpark block.
+    Both drafters can run eagerly or replay FULL decode graphs; the sidecar's
+    first token is copied into a persistent buffer that the captured DSpark
+    graph reads on every replay.  The optional 29B tree/dual-stream/aligned-
+    greedy paths are not ported yet.
     """
 
     _speculator_name = "MTP1+DSpark6"
@@ -109,7 +116,10 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
 
         super().__init__(vllm_config, device)
 
-        self._first = None
+        # The DSpark query graph captures reads from this buffer.  It must be
+        # allocated before capture and updated in place; never rebind it.
+        self._first = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
+        self._first_valid = False
         self._reported = False
         hf = self.draft_model_config.hf_config
         if (
@@ -252,12 +262,27 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
             self.mtp.prepare_propose(input_batch, num_sampled, num_rejected, sampler)
 
     def init_cudagraph_manager(self, cudagraph_mode):
-        if cudagraph_mode != CUDAGraphMode.NONE:
-            raise ValueError("MTP1+DSpark6 requires cudagraph_mode=NONE")
         super().init_cudagraph_manager(cudagraph_mode)
         if hasattr(self, "mtp"):
             self.mtp.update_stream = getattr(self, "update_stream", None)
+            # The MTP sidecar consumes the target's K+1-token decode batch, so
+            # capture its prefill graph on the target's query-length shapes.
+            self.mtp._prefill_cudagraph_query_lens = self.vllm_config.get_decode_cudagraph_query_lens(
+                self.vllm_config.uniform_decode_query_len
+            )
             self.mtp.init_cudagraph_manager(cudagraph_mode)
+
+    def capture(self):
+        # MTP proposes d0 before DSpark runs.  Capture its one-step graph first,
+        # then capture the DSpark query graph that reads the persistent token
+        # buffer.  During capture the buffer holds zero (inert) tokens.
+        if hasattr(self, "mtp"):
+            self.mtp.capture()
+        self._first_valid = True
+        try:
+            super().capture()
+        finally:
+            self._first_valid = False
 
     @torch.inference_mode()
     def propose(
@@ -305,7 +330,7 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
         if not (dummy_run or is_profile) and (not metadata or not slots or names.difference(slots)):
             raise RuntimeError("Missing MTP metadata or KV slots")
 
-        self._first = None
+        self._first_valid = False
         try:
             # Always run the one MTP step: even when the outer scheduler asks
             # for zero drafts this updates the sidecar's draft KV (the same
@@ -331,7 +356,8 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
             )
             if first.shape != (input_batch.num_reqs, 1):
                 raise RuntimeError(f"Expected one MTP token per request, got {first.shape}")
-            self._first = first[:, 0]
+            self._first[: input_batch.num_reqs].copy_(first[:, 0])
+            self._first_valid = True
             result = super().propose(
                 input_batch,
                 attn_metadata,
@@ -361,10 +387,10 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
                 self._reported = True
             return result
         finally:
-            self._first = None
+            self._first_valid = False
 
     def _sample_sequential(self, num_reqs, head_hidden):
-        if self._first is None:
+        if not getattr(self, "_first_valid", self._first is not None):
             raise RuntimeError("Missing MTP proposal")
         if num_reqs == 0:
             return
@@ -377,12 +403,13 @@ class AscendMTP1DSpark6(AscendDSparkSpeculator):
         base_logits = self.model.compute_draft_logits(sample_hidden).view(num_reqs, k, -1)
         # Keep DSpark's query and LM-head computation. Only position 0 is
         # replaced by the MTP token; the remaining Markov chain starts from it.
-        self.draft_tokens[:num_reqs, 0] = self._first[:num_reqs]
+        first = self._first[:num_reqs]
+        self.draft_tokens[:num_reqs, 0] = first
         if k > 1:
             hidden_steps = sample_hidden.view(num_reqs, k, -1)
             idx_map = self.sample_idx_mapping[: num_reqs * k].view(num_reqs, k)
             sample_pos = self.sample_pos[: num_reqs * k].view(num_reqs, k)
-            prev = self._first[:num_reqs]
+            prev = first
             state = None
             for i in range(1, k):
                 markov_embed, state = self._markov_step(prev, hidden_steps[:, i], state)
