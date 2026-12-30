@@ -3283,6 +3283,67 @@ def make_cpu_kv_cache(kv_heads: int = 8, head_dim: int = 16):
     )
 
 
+class TestMooncakeMixedGroupScheduler(unittest.TestCase):
+    def test_mixed_group_emits_per_transfer_group_geometry(self):
+        config = MockVllmConfig()
+        indexer_layer = "model.layers.0.self_attn.indexer.k_cache"
+        swa_layer = "model.layers.1.self_attn"
+        indexer_spec = AscendSFAIndexerCacheSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+        swa_spec = AscendSlidingWindowMLASpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=256,
+        )
+        uniform_spec = UniformTypeKVCacheSpecs(
+            block_size=128,
+            kv_cache_specs={indexer_layer: indexer_spec, swa_layer: swa_spec},
+        )
+        kv_cache_config = MockKVCacheConfig(
+            kv_cache_groups=[
+                MockKVCacheGroup(
+                    layer_names=[indexer_layer, swa_layer],
+                    kv_cache_spec=uniform_spec,
+                )
+            ]
+        )
+        with (
+            patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.init_ascend_config"),
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector.get_ascend_config",
+                return_value=MagicMock(),
+            ),
+        ):
+            scheduler = MooncakeConnectorScheduler(config, "test_engine", kv_cache_config)
+        self.assertEqual(
+            [info.tokens_per_block for info in scheduler.group_transfer_info],
+            [128, 128],
+        )
+        self.assertEqual(
+            [info.blocks_per_window for info in scheduler.group_transfer_info],
+            [0, 3],
+        )
+        request = MockRequest(
+            "mixed",
+            prompt_token_ids=list(range(10 * 128)),
+            kv_transfer_params={"do_remote_decode": True},
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        delayed, params = scheduler.request_finished(request, (list(range(1, 11)),))
+        self.assertTrue(delayed)
+        self.assertIsNotNone(params)
+        assert params is not None
+        self.assertEqual(params["remote_block_ids"], (list(range(1, 11)), [8, 9, 10]))
+        self.assertEqual(params["remote_group_page_tokens"], [128, 128])
+        self.assertEqual(params["remote_group_first_pages"], [0, 7])
+
+
 class TestMooncakeConnectorWorker(unittest.TestCase):
     def setUp(self):
         self.mock_transfer_engine = MagicMock()
@@ -4223,6 +4284,52 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             worker._get_kernel_block_ids([0], metadata.requests[request.request_id], 0, group_spec),
             ([5, 6], [36, 37]),
         )
+
+    def test_mixed_group_transfer_group_metadata_maps_indexer_full_and_swa_tail(self):
+        worker = self._build_non_cp_worker()
+        worker.block_size = 128
+        worker.block_size_scale = [[1], [1]]
+        worker.kv_group2layeridx = {
+            0: (
+                {
+                    "kv_cache_spec_type": "AscendSFAIndexerCacheSpec",
+                    "kv_cache_group_id": 0,
+                    "block_size": 128,
+                    "kv_cache_spec": {},
+                },
+                [0],
+            ),
+            1: (
+                {
+                    "kv_cache_spec_type": "AscendSlidingWindowMLASpec",
+                    "kv_cache_group_id": 0,
+                    "block_size": 128,
+                    "kv_cache_spec": {"sliding_window": 256},
+                },
+                [1],
+            ),
+        }
+        full_ids = list(range(1, 11))
+        meta = types.SimpleNamespace(
+            remote_pcp_size=1,
+            remote_dcp_size=1,
+            remote_ptp_size=1,
+            remote_port=30000,
+            remote_block_ids=(full_ids, [8, 9, 10]),
+            local_block_ids=(full_ids,),
+            local_full_block_ids=(full_ids,),
+            num_external_tokens=10 * 128,
+            num_prompt_blocks=10,
+            num_computed_tokens=0,
+            remote_block_size=128,
+            remote_engine_id="prefill",
+            remote_group_page_tokens=[128, 128],
+            remote_group_first_pages=[0, 7],
+        )
+        ports, local_ids, remote_ids = worker._get_kv_split_metadata("mixed", cast(ReqMeta, meta))
+        self.assertEqual(ports, [[30000]])
+        self.assertEqual(local_ids, [(full_ids, [8, 9, 10])])
+        self.assertEqual(remote_ids, [(full_ids, [8, 9, 10])])
 
     def test_get_kv_split_metadata_non_cp_uses_compress_ratio(self):
         """No-CP: the per-group compress_ratio scales the prefix-skip offset."""

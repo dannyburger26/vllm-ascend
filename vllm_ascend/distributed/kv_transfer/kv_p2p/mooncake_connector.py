@@ -170,6 +170,134 @@ class GroupTransferInfo:
     blocks_per_window: int
     is_state_group: bool
     dcp_sharded: bool = True
+    kv_cache_group_id: int | None = None
+
+
+@dataclass(frozen=True)
+class _TransferGroupDescriptor:
+    """One KV transfer group: the layers of a scheduler KV cache group that
+    share a transfer spec (type, head layout, DCP sharding and block size).
+
+    The Mooncake scheduler emits one block-id/geometry entry per transfer
+    group, and the worker builds its kv_group2layeridx in the same order.
+    """
+
+    kv_cache_group_id: int
+    group: Any
+    layer_names: tuple[str, ...]
+    layer_indices: tuple[int, ...]
+    kv_cache_spec: Any
+    total_num_kv_heads: int | None
+
+
+def _spec_num_key_value_heads(spec: Any) -> int | None:
+    for key in ("num_kv_heads", "num_key_value_heads"):
+        value = getattr(spec, key, None)
+        if isinstance(value, int):
+            return value
+    return None
+
+
+def _spec_total_num_kv_heads(
+    vllm_config: VllmConfig,
+    spec: Any,
+    layer_idx: int,
+    total_layers: int,
+) -> int | None:
+    if isinstance(spec, (AscendSFAIndexerCacheSpec, MLAAttentionSpec, AscendSlidingWindowMLASpec)):
+        return 1
+    local_num_kv_heads = _spec_num_key_value_heads(spec)
+    if local_num_kv_heads is None:
+        return None
+    model_config = vllm_config.model_config
+    speculative_config = vllm_config.speculative_config
+    if (
+        layer_idx >= total_layers
+        and speculative_config is not None
+        and speculative_config.draft_model_config is not None
+    ):
+        model_config = speculative_config.draft_model_config
+    return model_config.get_total_num_kv_heads()
+
+
+def _build_transfer_group_descriptors(
+    vllm_config: VllmConfig,
+    kv_cache_config: Any,
+    total_layers: int,
+    layer_specs: Mapping[str, Any] | None = None,
+) -> list[_TransferGroupDescriptor]:
+    """Split each scheduler KV cache group into transfer groups by KV spec.
+
+    Dict insertion order preserves the scheduler group order and the in-group
+    layer order, so every caller (producer scheduler, consumer scheduler and
+    worker) derives the same transfer-group indices from the same config.
+    """
+    from vllm.v1.worker.utils import extract_layer_index
+
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    num_attn_module = 2 if model_type in ("longcat_flash", "longcat_flash_ngram") else 1
+    index_cache_plane_base = total_layers * 2
+    next_mtp_layer_idx = total_layers
+    descriptors: list[_TransferGroupDescriptor] = []
+    for kv_cache_group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        layout = get_group_layout(group)
+        layout_specs = layout.kv_cache_specs if isinstance(layout, UniformTypeKVCacheSpecs) else None
+        entries: list[tuple[str, int, Any]] = []
+        for layer_name in group.layer_names:
+            if layer_specs is not None:
+                spec = layer_specs[layer_name]
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    spec = spec.kv_cache_specs[layer_name]
+            elif layout_specs is not None:
+                spec = layout_specs[layer_name]
+            else:
+                spec = layout
+            if "mtp" in layer_name or "eagle" in layer_name:
+                layer_idx = next_mtp_layer_idx
+                next_mtp_layer_idx += 1
+            elif isinstance(spec, AscendSFAIndexerCacheSpec):
+                layer_idx = index_cache_plane_base + extract_layer_index(layer_name, num_attn_module)
+            else:
+                layer_idx = extract_layer_index(layer_name, num_attn_module)
+            entries.append((layer_name, layer_idx, spec))
+
+        spec_groups: OrderedDict[
+            tuple[str, int | None, int | None, bool, int],
+            list[tuple[str, int, Any, int | None]],
+        ] = OrderedDict()
+        for layer_name, layer_idx, spec in entries:
+            total_num_kv_heads = _spec_total_num_kv_heads(
+                vllm_config, spec, layer_idx, total_layers
+            )
+            key = (
+                type(spec).__name__,
+                _spec_num_key_value_heads(spec),
+                total_num_kv_heads,
+                getattr(spec, "dcp_sharded", True),
+                getattr(spec, "block_size", 0),
+            )
+            spec_groups.setdefault(key, []).append(
+                (layer_name, layer_idx, spec, total_num_kv_heads)
+            )
+        if len(spec_groups) > 1:
+            logger.info(
+                "Split KV cache manager group %d into %d Mooncake transfer groups by KV spec: %s",
+                kv_cache_group_id,
+                len(spec_groups),
+                list(spec_groups),
+            )
+        for spec_entries in spec_groups.values():
+            descriptors.append(
+                _TransferGroupDescriptor(
+                    kv_cache_group_id=kv_cache_group_id,
+                    group=group,
+                    layer_names=tuple(entry[0] for entry in spec_entries),
+                    layer_indices=tuple(entry[1] for entry in spec_entries),
+                    kv_cache_spec=spec_entries[0][2],
+                    total_num_kv_heads=spec_entries[0][3],
+                )
+            )
+    return descriptors
 
 
 @dataclass
@@ -890,9 +1018,9 @@ class KVCacheRecvingThread(threading.Thread):
 
             return [layer_idx for layer_idx in layer_indices if in_partition(layer_idx)]
 
-        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-            self.kv_group2layeridx,
-            self.block_size_scale,
+        use_transfer_group_block_ids = (
+            len(local_block_ids) == len(self.kv_group2layeridx)
+            or transfer_groups_need_independent_block_ids(self.kv_group2layeridx, self.block_size_scale)
         )
 
         def get_remote_layer_idx(
@@ -1826,7 +1954,15 @@ class MooncakeConnectorScheduler:
         self.multi_nodes_meta_mapping: dict[str, dict[str, Any]] = {}
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.use_compress = self._model_uses_compress()
-        self.group_transfer_info = [self._get_group_transfer_info(group) for group in kv_cache_config.kv_cache_groups]
+        total_layers = self.vllm_config.model_config.get_total_num_hidden_layers()
+        if not isinstance(total_layers, int):
+            total_layers = 0
+        self.transfer_groups = _build_transfer_group_descriptors(
+            self.vllm_config, kv_cache_config, total_layers
+        )
+        self.group_transfer_info = [
+            self._get_transfer_group_info(descriptor) for descriptor in self.transfer_groups
+        ]
         self.need_truncate = self.use_compress or any(info.is_state_group for info in self.group_transfer_info)
 
     def _model_uses_compress(self) -> bool:
@@ -1834,24 +1970,27 @@ class MooncakeConnectorScheduler:
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         return isinstance(compress_ratios, (list, tuple, dict))
 
-    def _get_group_transfer_info(self, group: Any) -> GroupTransferInfo:
-        specs = self._get_group_unique_specs(group)
-        first_spec = specs[0] if specs else get_group_layout(group)
-        block_size = getattr(get_group_layout(group), "block_size", getattr(first_spec, "block_size", self.block_size))
-        is_state_group = any(isinstance(spec, MambaSpec) for spec in specs)
-        sliding_window = 0
+    def _get_transfer_group_info(self, descriptor: _TransferGroupDescriptor) -> GroupTransferInfo:
+        spec = descriptor.kv_cache_spec
+        block_size = getattr(spec, "block_size", None)
+        if not isinstance(block_size, int):
+            block_size = getattr(get_group_layout(descriptor.group), "block_size", None)
+        if not isinstance(block_size, int):
+            block_size = self.block_size
+        is_state_group = isinstance(spec, MambaSpec)
+        sliding_window = spec.sliding_window if isinstance(spec, SlidingWindowSpec) else 0
         compress_ratio = 1
-        for spec in specs:
-            if isinstance(spec, SlidingWindowSpec):
-                sliding_window = spec.sliding_window
-            elif hasattr(spec, "compress_ratio"):
-                compress_ratio = spec.compress_ratio
+        if not isinstance(spec, SlidingWindowSpec):
+            ratio = getattr(spec, "compress_ratio", 1)
+            if isinstance(ratio, int):
+                compress_ratio = ratio
 
         return GroupTransferInfo(
-            tokens_per_block=block_size * max(1, int(compress_ratio)),
+            tokens_per_block=block_size * max(1, compress_ratio),
             blocks_per_window=cdiv(sliding_window, block_size) + 1 if sliding_window else 0,
             is_state_group=is_state_group,
-            dcp_sharded=first_spec.dcp_sharded,
+            dcp_sharded=getattr(spec, "dcp_sharded", True),
+            kv_cache_group_id=descriptor.kv_cache_group_id,
         )
 
     def _get_group_unique_specs(self, group: Any) -> list[Any]:
@@ -1877,10 +2016,16 @@ class MooncakeConnectorScheduler:
         if len(block_ids) == 0:
             return block_ids
 
-        assert len(block_ids) == len(self.group_transfer_info), "Number of KV cache groups must match"
+        source_group_ids = [
+            info.kv_cache_group_id if info.kv_cache_group_id is not None else index
+            for index, info in enumerate(self.group_transfer_info)
+        ]
+        required_groups = max(source_group_ids) + 1 if source_group_ids else 0
+        assert len(block_ids) == required_groups, "Number of KV cache groups must match"
 
         transfer_block_ids = []
-        for blocks, group_info in zip(block_ids, self.group_transfer_info):
+        for source_group_id, group_info in zip(source_group_ids, self.group_transfer_info):
+            blocks = block_ids[source_group_id]
             is_aligned_state_group = group_info.is_state_group and (
                 get_mamba_cache_mode(self.vllm_config.cache_config) == "align"
             )
@@ -2455,65 +2600,24 @@ class MooncakeConnectorWorker:
         return model_config.get_total_num_kv_heads()
 
     def _build_kv_group2layeridx(self) -> dict[int, tuple[dict[str, Any], list[int]]]:
-        from vllm.v1.worker.utils import extract_layer_index
-
         kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] = {}
-        model_type = self.vllm_config.model_config.hf_text_config.model_type
-        num_attn_module = 2 if model_type in ("longcat_flash", "longcat_flash_ngram") else 1
-        index_cache_plane_base = self.total_layers * 2
-        next_mtp_layer_idx = self.total_layers
-        transfer_group_id = 0
-        for kv_cache_group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
-            layer_entries: list[tuple[str, int]] = []
-            # For eagle3 method there is no "mtp" in layer names, and upstream model initiation assigns the layer id
-            # that is sliced by Pipeline Parallel. So the eagle layer id will confilt with target model layers.
-            # Here we determine whether the current layer is an eagle layer based on whether the layer id has been
-            # assigned to previous layers. If the layer id has been assigned, we treat the current layer as
-            # an eagle layer and assign a new layer id starting from total_layers.
-            for layer_name in group_spec.layer_names:
-                if "mtp" in layer_name or "eagle" in layer_name:
-                    layer_idx = next_mtp_layer_idx
-                    next_mtp_layer_idx += 1
-                elif self._is_index_cache_layer(layer_name):
-                    layer_idx = index_cache_plane_base + extract_layer_index(layer_name, num_attn_module)
-                else:
-                    layer_idx = extract_layer_index(layer_name, num_attn_module)
-                layer_entries.append((layer_name, layer_idx))
-
-            spec_groups: OrderedDict[
-                tuple[str, int | None, int | None, bool, int],
-                list[tuple[str, int, Any, int | None]],
-            ] = OrderedDict()
-            for layer_name, layer_idx in layer_entries:
-                kv_cache_spec = self._get_layer_spec(layer_name)
-                total_num_kv_heads = self._get_spec_total_num_kv_heads(kv_cache_spec, layer_idx)
-                spec_key = self._get_kv_transfer_spec_key(kv_cache_spec, total_num_kv_heads)
-                spec_groups.setdefault(spec_key, []).append((layer_name, layer_idx, kv_cache_spec, total_num_kv_heads))
-
-            if len(spec_groups) > 1:
-                logger.info(
-                    "Split KV cache manager group %d into %d Mooncake transfer groups by KV spec: %s",
-                    kv_cache_group_id,
-                    len(spec_groups),
-                    list(spec_groups),
-                )
-
-            for entries in spec_groups.values():
-                layer_names = [layer_name for layer_name, _, _, _ in entries]
-                layer_indices = [layer_idx for _, layer_idx, _, _ in entries]
-                kv_cache_spec = entries[0][2]
-                total_num_kv_heads = entries[0][3]
-                kv_group2layeridx[transfer_group_id] = (
-                    self._serialize_kv_group_spec(
-                        group_spec,
-                        layer_names=layer_names,
-                        kv_cache_spec=kv_cache_spec,
-                        kv_cache_group_id=kv_cache_group_id,
-                        total_num_kv_heads=total_num_kv_heads,
-                    ),
-                    layer_indices,
-                )
-                transfer_group_id += 1
+        descriptors = _build_transfer_group_descriptors(
+            self.vllm_config,
+            self.kv_cache_config,
+            self.total_layers,
+            layer_specs=self._layer_specs,
+        )
+        for transfer_group_id, descriptor in enumerate(descriptors):
+            kv_group2layeridx[transfer_group_id] = (
+                self._serialize_kv_group_spec(
+                    descriptor.group,
+                    layer_names=list(descriptor.layer_names),
+                    kv_cache_spec=descriptor.kv_cache_spec,
+                    kv_cache_group_id=descriptor.kv_cache_group_id,
+                    total_num_kv_heads=descriptor.total_num_kv_heads,
+                ),
+                list(descriptor.layer_indices),
+            )
         return kv_group2layeridx
 
     def _has_mamba_group(self) -> bool:
@@ -2986,6 +3090,27 @@ class MooncakeConnectorWorker:
     def _get_kv_cache_group_id(group_idx: int, group_spec: dict[str, Any]) -> int:
         return group_spec.get("kv_cache_group_id", group_idx)
 
+    def _remote_metadata_uses_transfer_groups(self, meta: ReqMeta) -> bool:
+        """Whether remote metadata arrays use transfer-group (not scheduler-group) indices."""
+        remote_ids = getattr(meta, "remote_block_ids", ())
+        if not remote_ids:
+            return False
+        num_transfer_groups = len(self.kv_group2layeridx)
+        if len(remote_ids) != num_transfer_groups:
+            return False
+        group_ids = {
+            self._get_kv_cache_group_id(idx, spec)
+            for idx, (spec, _) in self.kv_group2layeridx.items()
+        }
+        return num_transfer_groups > len(group_ids)
+
+    def _get_remote_group_index(
+        self, meta: ReqMeta, group_idx: int, group_spec: dict[str, Any]
+    ) -> int:
+        if self._remote_metadata_uses_transfer_groups(meta):
+            return group_idx
+        return self._get_kv_cache_group_id(group_idx, group_spec)
+
     def _is_m3_index_cache_group(self, group_spec: dict[str, Any]) -> bool:
         if group_spec.get("kv_cache_spec_type") != "AscendSFAIndexerCacheSpec":
             return False
@@ -3004,8 +3129,9 @@ class MooncakeConnectorWorker:
     ) -> tuple[list[int], list[int]]:
         """Map sequence token offsets to physical pages when the group has DCP=1."""
         group_id = self._get_kv_cache_group_id(group_idx, group_spec)
+        remote_group_id = self._get_remote_group_index(meta, group_idx, group_spec)
         if group_spec["kv_cache_spec_type"] in ("MambaSpec", "CircularBufferSpec"):
-            return list(meta.local_block_ids[group_id]), list(meta.remote_block_ids[group_id])
+            return list(meta.local_block_ids[group_id]), list(meta.remote_block_ids[remote_group_id])
         local_ids = meta.local_block_ids[group_id]
         if not local_ids or meta.num_external_tokens <= 0:
             return [], []
@@ -3019,7 +3145,7 @@ class MooncakeConnectorWorker:
         # Group pages can be smaller than the global cache block size.
         remote_group_page_tokens = getattr(meta, "remote_group_page_tokens", None)
         if remote_group_page_tokens is not None:
-            remote_page_tokens = remote_group_page_tokens[group_id]
+            remote_page_tokens = remote_group_page_tokens[remote_group_id]
         if remote_page_tokens <= 0 or remote_page_tokens % kernel_size:
             raise ValueError("KV cache P/D pages must use the same kernel block granularity.")
         remote_scale = remote_page_tokens // kernel_size
@@ -3027,7 +3153,7 @@ class MooncakeConnectorWorker:
             # Older scheduler metadata provides only the receive suffix. Keep
             # its physical ordering and skip the already cached remote kernels.
             local = self._expand_block_ids(list(local_ids), local_scale)
-            remote = self._expand_block_ids(list(meta.remote_block_ids[group_id]), remote_scale)
+            remote = self._expand_block_ids(list(meta.remote_block_ids[remote_group_id]), remote_scale)
             remote = remote[meta.num_computed_tokens // kernel_size :]
             count = min(len(local), len(remote))
             return local[:count], remote[:count]
@@ -3035,17 +3161,18 @@ class MooncakeConnectorWorker:
         if first_block < 0:
             raise ValueError("KV cache local block suffix exceeds the full block table.")
         end_token = meta.num_computed_tokens + meta.num_external_tokens
-        remote_ids = meta.remote_block_ids[group_id]
+        remote_ids = meta.remote_block_ids[remote_group_id]
         remote_first_page = 0
         cache_spec = group_spec.get("kv_cache_spec", {})
         specs = (cache_spec, *cache_spec.values()) if isinstance(cache_spec, dict) else ()
-        remote_group_first_pages = getattr(meta, "remote_group_first_pages", None)
-        if remote_group_first_pages is not None:
-            remote_first_page = remote_group_first_pages[group_id]
-        elif any(
+        is_swa_group = any(
             isinstance(spec, dict) and isinstance(spec.get("sliding_window"), int) and spec["sliding_window"] > 0
             for spec in specs
-        ):
+        )
+        remote_group_first_pages = getattr(meta, "remote_group_first_pages", None)
+        if remote_group_first_pages is not None:
+            remote_first_page = remote_group_first_pages[remote_group_id]
+        elif is_swa_group:
             # The sender exports only the non-null SWA window tail. Its
             # first entry therefore need not be prompt page zero. Keep the
             # absolute positions used by the receiver's full block table.
@@ -3062,7 +3189,15 @@ class MooncakeConnectorWorker:
                     break
                 remote_page, remote_offset = divmod(token_start, remote_page_tokens)
                 remote_page -= remote_first_page
-                if remote_page < 0 or remote_page >= len(remote_ids):
+                if remote_page < 0:
+                    if is_swa_group:
+                        # A mixed scheduler group keeps the full shared block
+                        # table on the receiver while the producer exports only
+                        # the SWA window tail for this transfer group. Pages
+                        # before the exported window are not needed by SWA.
+                        continue
+                    raise ValueError("Insufficient remote KV blocks for PD transfer.")
+                if remote_page >= len(remote_ids):
                     raise ValueError("Insufficient remote KV blocks for PD transfer.")
                 local_kernel_ids.append(block_id * local_scale + kernel_offset)
                 remote_kernel_ids.append(remote_ids[remote_page] * remote_scale + remote_offset // kernel_size)
@@ -3130,8 +3265,9 @@ class MooncakeConnectorWorker:
             chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
         pcp_offset = self._get_selected_pcp_rank(req_id, meta.remote_pcp_size) * prefill_tp_size
         remote_handshake_port_list = [[x + meta.remote_port + pcp_offset for x in chosen_rank_list]]
-        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-            self.kv_group2layeridx, self.block_size_scale
+        use_transfer_group_block_ids = (
+            transfer_groups_need_independent_block_ids(self.kv_group2layeridx, self.block_size_scale)
+            or self._remote_metadata_uses_transfer_groups(meta)
         )
         local_block_ids: list[list[int]] = [
             [] for _ in (self.kv_group2layeridx if use_transfer_group_block_ids else meta.local_block_ids)
@@ -3142,6 +3278,7 @@ class MooncakeConnectorWorker:
         for group_idx, (group_spec, layer_indices) in self.kv_group2layeridx.items():
             spec_type = group_spec["kv_cache_spec_type"]
             group_id = self._get_kv_cache_group_id(group_idx, group_spec)
+            remote_group_id = self._get_remote_group_index(meta, group_idx, group_spec)
             block_id_idx = group_idx if use_transfer_group_block_ids else group_id
             if spec_type == "MambaSpec":
                 # KDA keeps the full sequence state for this TP rank's heads.
@@ -3167,7 +3304,7 @@ class MooncakeConnectorWorker:
                 # Rejected requests enqueue an empty receive to release P-side KV.
                 # Keep the selected ports and empty IDs for the completion signal.
                 continue
-            remote_blocks = meta.remote_block_ids[group_id]
+            remote_blocks = meta.remote_block_ids[remote_group_id]
             first_block = meta.num_computed_tokens // self.block_size
             first_block += (self.dcp_rank - first_block) % self.dcp_size
             # P owns the full sequence; D rank r owns r, r + DCP, ... .
@@ -3225,7 +3362,12 @@ class MooncakeConnectorWorker:
                 + 1
             )
             meta.local_block_ids = tuple([] for _ in range(num_groups))
-            meta.remote_block_ids = tuple([] for _ in range(num_groups))
+            num_remote_groups = (
+                len(self.kv_group2layeridx)
+                if self._remote_metadata_uses_transfer_groups(meta)
+                else num_groups
+            )
+            meta.remote_block_ids = tuple([] for _ in range(num_remote_groups))
 
         prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
 
@@ -3246,9 +3388,12 @@ class MooncakeConnectorWorker:
             remote_handshake_port_list = [[x + meta.remote_port + pcp_offset for x in chosen_rank_list]]
             # Complete KV replicas use the same logical-to-kernel block mapping
             # as the non-CP path.
-            use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-                self.kv_group2layeridx,
-                self.block_size_scale,
+            use_transfer_group_block_ids = (
+                transfer_groups_need_independent_block_ids(
+                    self.kv_group2layeridx,
+                    self.block_size_scale,
+                )
+                or self._remote_metadata_uses_transfer_groups(meta)
             )
             local_block_ids: list[list[int]]
             remote_block_ids: list[list[int]]
@@ -3475,9 +3620,12 @@ class MooncakeConnectorWorker:
         num_external_blocks_p = math.ceil(meta.num_external_tokens / remote_block_size)
 
         kv_group_items = list(self.kv_group2layeridx.items())
-        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-            self.kv_group2layeridx,
-            self.block_size_scale,
+        use_transfer_group_block_ids = (
+            transfer_groups_need_independent_block_ids(
+                self.kv_group2layeridx,
+                self.block_size_scale,
+            )
+            or self._remote_metadata_uses_transfer_groups(meta)
         )
         sequence_group_idx = next(
             (
@@ -3585,12 +3733,13 @@ class MooncakeConnectorWorker:
             is_final_shard = remote_kv_id == len(remote_handshake_port_list) - 1
             for group_idx, (group_spec, layer_indices) in kv_group_items:
                 kv_cache_group_id = self._get_kv_cache_group_id(group_idx, group_spec)
+                remote_group_id = self._get_remote_group_index(meta, group_idx, group_spec)
                 block_id_idx = group_idx if use_transfer_group_block_ids else kv_cache_group_id
                 if group_spec["kv_cache_spec_type"] == "MambaSpec":
                     # Mamba state is not context-block sharded like attention
                     # KV. Transfer the final state from the final PCP/DCP shard.
                     group_remote_block_ids[block_id_idx] = (
-                        list(meta.remote_block_ids[kv_cache_group_id]) if is_final_shard else []
+                        list(meta.remote_block_ids[remote_group_id]) if is_final_shard else []
                     )
                     group_local_block_ids[block_id_idx] = (
                         list(meta.local_block_ids[kv_cache_group_id]) if is_final_shard else []
@@ -3609,7 +3758,7 @@ class MooncakeConnectorWorker:
                 # n == 0, so both kernel lists naturally come out empty.
                 _, remote_scale, kernel_size = group_kernel_params[group_idx]
                 remote_logical = list(
-                    meta.remote_block_ids[kv_cache_group_id][remote_first : remote_first + num_blocks_to_pull]
+                    meta.remote_block_ids[remote_group_id][remote_first : remote_first + num_blocks_to_pull]
                 )
                 if local_cp_size > remote_cp_size:
                     remote_logical = [
@@ -4059,26 +4208,21 @@ class MooncakeConnectorWorker:
         # Replicated groups (SFA indexer, dcp=1 draft) keep complete local
         # copies and are not part of this transfer, so select the main
         # attention group's cache-group slot instead of requiring one group.
-        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
-            self.kv_group2layeridx,
-            self.block_size_scale,
-        )
-        block_id_idx: int | None = None
+        remote_group_idx: int | None = None
+        local_group_idx: int | None = None
         for group_idx, (group_spec, _) in self.kv_group2layeridx.items():
             if group_spec.get("kv_cache_spec_type") == "MambaSpec":
                 continue
             if is_dcp_replicated_attention_group(group_spec):
                 continue
-            block_id_idx = (
-                group_idx
-                if use_transfer_group_block_ids
-                else self._get_kv_cache_group_id(group_idx, group_spec)
-            )
+            remote_group_idx = self._get_remote_group_index(meta, group_idx, group_spec)
+            local_group_idx = self._get_kv_cache_group_id(group_idx, group_spec)
             break
         if (
-            block_id_idx is None
-            or block_id_idx >= len(meta.remote_block_ids)
-            or block_id_idx >= len(meta.local_block_ids)
+            remote_group_idx is None
+            or local_group_idx is None
+            or remote_group_idx >= len(meta.remote_block_ids)
+            or local_group_idx >= len(meta.local_block_ids)
         ):
             return tuple(), tuple()
 
@@ -4105,8 +4249,8 @@ class MooncakeConnectorWorker:
         if num_prefix_cached_blocks > 0 and not meta.local_full_block_ids:
             raise AssertionError("SFA replicate-K requires full local block ids when prefix cache is used.")
 
-        remote_blocks = list(meta.remote_block_ids[block_id_idx])
-        local_full_blocks = list((meta.local_full_block_ids or meta.local_block_ids)[block_id_idx])
+        remote_blocks = list(meta.remote_block_ids[remote_group_idx])
+        local_full_blocks = list((meta.local_full_block_ids or meta.local_block_ids)[local_group_idx])
         if not local_full_blocks:
             return tuple(), tuple()
 
