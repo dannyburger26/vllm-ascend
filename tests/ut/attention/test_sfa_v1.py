@@ -1512,6 +1512,7 @@ class TestAscendSFAImpl(TestBase):
         self.addCleanup(patcher_cfg.stop)
         self.impl.q_proj = MagicMock()
         self.impl.q_proj._chunk_size = 0
+        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=quant_method)
         self.impl.kv_a_proj_with_mqa = None
         # Path resolution tests: mock weight processing so only the routing
         # decision is exercised, not tensor operations.
@@ -1630,6 +1631,7 @@ class TestAscendSFAImpl(TestBase):
         self.impl.q_a_layernorm.variance_epsilon = 1e-5
         self.impl.q_proj = MagicMock()
         self.impl.q_proj._chunk_size = 0
+        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=quant_method)
 
     def test_reasons_kv_producer_not_blocked(self):
         """KV producers take PROLOG_V3 too: the prefill/P-node CP route is
@@ -1644,11 +1646,28 @@ class TestAscendSFAImpl(TestBase):
         self._setup_prolog_v3_state()
         self.impl._quant_type = None
         self.impl.fused_qkv_a_proj.quant_method = SimpleNamespace(quant_method=None)
+        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=None)
         self.impl.enable_sparse_sfa_c8 = True
         self.impl.enable_sparse_sfa_turboquant = False
 
         reasons = self.impl._get_prolog_v3_unsupported_reasons()
         self.assertTrue(any("C8 sparse requires quantized" in r for r in reasons))
+
+    def test_reasons_q_proj_scheme_mismatch_blocked(self):
+        self._setup_prolog_v3_state()
+        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=object())
+
+        reasons = self.impl._get_prolog_v3_unsupported_reasons()
+        self.assertTrue(any("same quantization scheme" in r for r in reasons))
+
+    def test_reasons_q_proj_scheme_match_allowed(self):
+        self._setup_prolog_v3_state()
+        self.impl.q_proj.quant_method = SimpleNamespace(
+            quant_method=self.impl.fused_qkv_a_proj.quant_method.quant_method
+        )
+
+        reasons = self.impl._get_prolog_v3_unsupported_reasons()
+        self.assertFalse(any("same quantization scheme" in r for r in reasons))
 
     def test_nope_preserves_learned_query_tail(self):
         self.impl.use_rope = False

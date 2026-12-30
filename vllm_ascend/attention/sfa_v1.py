@@ -1289,6 +1289,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("PROLOG_V3: C8 sparse requires quantized projections.")
         if getattr(self.q_proj, "_chunk_size", 0):
             reasons.append("PROLOG_V3 does not support chunked q_proj weights yet.")
+        q_quant_method = self._get_layer_quant_method(self.q_proj)
+        q_qt = type(q_quant_method) if q_quant_method is not None else None
+        if qt != q_qt:
+            reasons.append(
+                "PROLOG_V3 requires fused_qkv_a_proj and q_proj to use the same "
+                "quantization scheme; falling back to NATIVE preprocessing."
+            )
 
         return reasons
 
