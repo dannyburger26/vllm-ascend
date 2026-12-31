@@ -34,6 +34,11 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.core.kv_cache_pools import (
+    layer_pool_block,
+    layer_pool_blocks,
+    private_pools_enabled,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
@@ -249,6 +254,12 @@ class BaseKVPoolWorker(ABC):
         self.backend_name = self.backend.lower()
         kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
+        # Private pools: resolve each layer's own pool block count up front so
+        # registration and transfer geometry never derive from the global
+        # minimum `num_blocks` (which only equals the smallest pool).
+        self._layer_pool_blocks = (
+            layer_pool_blocks(kv_cache_config) if kv_cache_config is not None else None
+        )
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -689,7 +700,6 @@ class BaseKVPoolWorker(ABC):
         group_block_strides: list[int] = []
         group_cache_entry_segments: list[tuple[int, int]] = []
         layer_names_by_physical: dict[int, list[str]] = {}
-        num_blocks = self._get_host_num_blocks(layer_names[0]) if layer_names else None
         for layer_name in layer_names:
             phys = self._extract_physical_layer_index(layer_name)
             phys = self._global_to_local_layer.get(phys, phys)
@@ -704,6 +714,7 @@ class BaseKVPoolWorker(ABC):
             for layer_name in sorted(layer_names_by_physical[phys]):
                 cache_or_caches = self.kv_caches[layer_name]
                 caches = self._as_cache_tuple(cache_or_caches)
+                num_blocks = self._layer_num_blocks(layer_name)
                 combined = self._get_combined_cache_transfer_segments(caches, group_id, num_blocks=num_blocks)
                 cache_segments = (
                     [combined]
@@ -812,6 +823,25 @@ class BaseKVPoolWorker(ABC):
         layout = self._transfer_layout
         return layout.get_host_num_blocks(name) if layout is not None else None
 
+    def _layer_num_blocks(self, layer_name: str) -> int | None:
+        """Resolve this layer's own KV pool block count (private-pool aware).
+
+        Host-resident layers keep their dedicated host pool. Device layers use
+        their own group pool's block count when private pools are enabled, and
+        the single global count otherwise.
+        """
+        host_blocks = self._get_host_num_blocks(layer_name)
+        if host_blocks is not None:
+            return host_blocks
+        layer_blocks = getattr(self, "_layer_pool_blocks", None)
+        if layer_blocks is None:
+            return None
+        return layer_pool_block(
+            layer_blocks,
+            layer_name,
+            fallback=None if private_pools_enabled(self.kv_cache_config) else self.num_blocks,
+        )
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         if self.shared_pool is not None:
             self.shared_pool.register(kv_caches)
@@ -851,7 +881,7 @@ class BaseKVPoolWorker(ABC):
         logger.info("num_blocks: %s", self.num_blocks)
         self.block_len = []
         self.block_stride = []
-        num_blocks = self._get_host_num_blocks(first_name)
+        num_blocks = self._layer_num_blocks(first_name)
         for cache in first_kv_cache_tuple:
             block_len, block_stride, _, _ = self._get_cache_block_metadata(cache, num_blocks=num_blocks)
             logger.info("block_shape: %s", cache.shape[1:])
@@ -889,7 +919,7 @@ class BaseKVPoolWorker(ABC):
         registered_regions: dict[int, tuple[int, int]] = {}
         registration_caches = {**kv_caches, **auxiliary_caches} if auxiliary_caches else kv_caches
         for layer_name, cache_or_caches in registration_caches.items():
-            num_blocks = self._get_host_num_blocks(layer_name)
+            num_blocks = self._layer_num_blocks(layer_name)
             for cache in self._as_cache_tuple(cache_or_caches):
                 base_addr = cache.data_ptr()
                 _, _, region_len, _ = self._get_cache_block_metadata(cache, num_blocks=num_blocks)

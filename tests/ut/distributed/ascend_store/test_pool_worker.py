@@ -5553,5 +5553,45 @@ class TestLazyInitGate(unittest.TestCase):
                 self.assertEqual(backend_cls.call_args.kwargs["lazy_init"], expected)
 
 
+class TestPrivatePoolLayerBlockCounts(unittest.TestCase):
+    """Per-layer pool block counts (PR #19249 port to the private-pool helpers)."""
+
+    def _worker(self, *, layer_pool_blocks, pool_num_blocks_list, num_blocks):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
+
+        worker = pool_worker.KVPoolWorker.__new__(pool_worker.KVPoolWorker)
+        worker.num_blocks = num_blocks
+        worker._transfer_layout = None
+        worker._layer_pool_blocks = layer_pool_blocks
+        worker.kv_cache_config = SimpleNamespace(pool_num_blocks_list=pool_num_blocks_list)
+        return worker
+
+    def test_layer_uses_its_own_private_pool_block_count(self):
+        worker = self._worker(
+            layer_pool_blocks={"target.attn": 8, "draft.attn": 2},
+            pool_num_blocks_list=[8, 2],
+            num_blocks=2,
+        )
+        self.assertEqual(worker._layer_num_blocks("target.attn"), 8)
+        self.assertEqual(worker._layer_num_blocks("draft.attn"), 2)
+
+    def test_missing_layer_falls_back_only_on_legacy_lane(self):
+        worker = self._worker(layer_pool_blocks={"target.attn": 8}, pool_num_blocks_list=None, num_blocks=8)
+        self.assertEqual(worker._layer_num_blocks("missing.attn"), 8)
+        worker = self._worker(layer_pool_blocks={"target.attn": 8}, pool_num_blocks_list=[8, 2], num_blocks=2)
+        with self.assertRaises(ValueError):
+            worker._layer_num_blocks("missing.attn")
+
+    def test_host_layer_keeps_host_pool_count(self):
+        worker = self._worker(
+            layer_pool_blocks={"target.attn": 8, "draft.attn": 2},
+            pool_num_blocks_list=[8, 2],
+            num_blocks=2,
+        )
+        worker._transfer_layout = SimpleNamespace(get_host_num_blocks=lambda name: 5 if name == "host.attn" else None)
+        self.assertEqual(worker._layer_num_blocks("host.attn"), 5)
+        self.assertEqual(worker._layer_num_blocks("draft.attn"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

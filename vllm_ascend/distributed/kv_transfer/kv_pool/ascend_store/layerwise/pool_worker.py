@@ -612,7 +612,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 for name in group.layer_names
                 if name in self._dspark_draft_layer_names
             }
-            self.dspark_prefix_cache.register(draft_caches, layer_group_ids, self.original_block_size, self.num_blocks)
+            # The draft layers may sit in their own private pool, whose block
+            # count differs from the global (minimum) `num_blocks`.
+            draft_num_blocks = self.num_blocks
+            for name in sorted(draft_caches):
+                layer_blocks = self._layer_num_blocks(name)
+                if layer_blocks is not None:
+                    draft_num_blocks = layer_blocks
+                    break
+            self.dspark_prefix_cache.register(
+                draft_caches, layer_group_ids, self.original_block_size, draft_num_blocks
+            )
 
     def _copy_dspark_prefix(self, gvas: Any, addrs: Any, sizes: Any, direction: int) -> int:
         assert isinstance(self.kv_recv_thread, KVTransferThread)

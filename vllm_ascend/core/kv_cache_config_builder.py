@@ -25,6 +25,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -147,6 +148,8 @@ _PRIVATE_POOL_CONNECTORS = frozenset(
         "MooncakePushConnector",
         "MooncakeSFACompatibleConnector",
         "SfaRemoteD2HConnector",
+        # AscendStore per-layer pool block counts (PR #19249 port).
+        "AscendStoreConnector",
     }
 )
 
@@ -169,6 +172,64 @@ def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return getattr(attention, "hisparse_config", None) is not None
 
 
+def _fit_windowed_draft_pages(vllm_config, configs):
+    """Fit windowed draft pages into the target page budget before unify.
+
+    Port of upstream vllm-ascend PR #28812, generalized to an MLA target:
+    ``unify_kv_cache_spec_page_size`` cannot pad MLA specs, so a windowed
+    draft whose page is larger than the target page makes unify raise and
+    drop us into the full-attention fallback. Shrink each draft block until
+    its page fits the target page (padded up), keeping the sliding-window
+    manager so out-of-window draft KV can be freed.
+    """
+    if not configs:
+        return configs
+    first = next(iter(configs.values()))
+    if not hasattr(first, "spec"):
+        return configs
+    drafts = {
+        name: config
+        for name, config in configs.items()
+        if getattr(config, "is_draft", False)
+    }
+    if not drafts:
+        return configs
+    if any(not issubclass(config.manager_cls, SlidingWindowManager) for config in drafts.values()):
+        return configs
+    targets = [config.spec for config in configs.values() if not getattr(config, "is_draft", False)]
+    if not targets:
+        return configs
+    target_page = max(spec.page_size_bytes for spec in targets)
+    result = configs.copy()
+    for name, config in drafts.items():
+        spec = config.spec
+        if not isinstance(spec, AttentionSpec) or isinstance(spec, MLAAttentionSpec):
+            return configs
+        if spec.tokens_per_state != 1 or spec.block_size <= 0:
+            return configs
+        per_token = spec.unpadded_page_size_bytes // spec.block_size
+        if per_token <= 0:
+            return configs
+        if spec.unpadded_page_size_bytes > target_page:
+            max_block = target_page // per_token
+            block = spec.block_size
+            while block > max_block and block > 1:
+                # Every Ascend GQA attention backend reports a 128-token
+                # minimum kernel block; never shrink below that.
+                if block % 2 or block // 2 < 128:
+                    return configs
+                block //= 2
+            if block > max_block:
+                return configs
+            spec = replace(spec, block_size=block)
+        if target_page % spec.get_block_stride_alignment():
+            return configs
+        if spec.page_size_padded not in (None, target_page):
+            return configs
+        result[name] = replace(config, spec=replace(spec, page_size_padded=target_page))
+    return result
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -188,6 +249,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if vllm_version_is("0.34.0"):
             groups = self._get_release_groups(vllm_config, kv_cache_spec)
         else:
+            kv_cache_spec = _fit_windowed_draft_pages(vllm_config, kv_cache_spec)
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
             speculative = getattr(vllm_config, "speculative_config", None)
             if speculative is not None and speculative.method == "dspark":
@@ -407,7 +469,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return "no KV cache groups provided to validate KV cache specs"
         if is_step5_groups(kv_cache_groups):
             return "Step5 CSA tail-ring/summary by-size reuse layouts are not pool-aware yet"
-        attention_precisions: set[tuple[object, object]] = set()
         for group in kv_cache_groups:
             specs = getattr(group, "kv_cache_specs", None)
             if isinstance(specs, Mapping):
@@ -424,6 +485,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if not group_specs:
                 return f"cannot inspect KV cache specs for group {group!r}; refusing private KV pools"
             host_resident = bool(getattr(group, "host_resident", False))
+            group_precisions: set[tuple[object, object]] = set()
             for spec in group_specs:
                 if isinstance(spec, _HISPARSE_PAGE_SPEC_TYPES):
                     return f"{type(spec).__name__} HiSparse page layouts are not pool-aware yet"
@@ -431,17 +493,20 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     return "Mamba/hybrid groups still require a shared pool and per-layer state accounting"
                 if isinstance(spec, (AscendPackedAttentionSpec, AscendIndexerKPoolTailSpec)):
                     return f"{type(spec).__name__} packed/pooled layouts are not pool-aware yet"
-                # Match upstream has_mixed_precision_kv_cache: host-resident
-                # groups do not contribute to the device attention precisions.
+                # Host-resident groups do not contribute to the device attention precisions.
                 if not host_resident and isinstance(spec, AttentionSpec):
-                    attention_precisions.add(
+                    group_precisions.add(
                         (getattr(spec, "dtype", None), getattr(spec, "kv_quant_mode", None))
                     )
-        if len(attention_precisions) > 1:
-            return (
-                "mixed-precision KV cache (needs_kv_cache_zeroing) still zeroes blocks with the "
-                "global num_blocks"
-            )
+            # Private pools are disjoint per group: a block is only ever reused
+            # by layers of its own group. Cross-group precision mixing therefore
+            # needs no global-num_blocks zeroing; only one group mixing
+            # precisions still does.
+            if len(group_precisions) > 1:
+                return (
+                    "mixed-precision KV cache within one group (needs_kv_cache_zeroing) still "
+                    "zeroes blocks with the global num_blocks"
+                )
         return None
 
     def _connector_private_pool_reason(self, transfer) -> str | None:
