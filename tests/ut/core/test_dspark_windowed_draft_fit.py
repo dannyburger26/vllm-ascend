@@ -72,7 +72,11 @@ DRAFT_TOKENS = 12288          # 5-layer GQA draft K+V bf16 per layer per token
 def _configs(block_size=4096, draft_block=4096, draft_manager=SlidingWindowManager):
     target = Config(spec=MLAAttentionSpec(block_size=block_size, per_token=TARGET_TOKENS))
     draft = Config(
-        spec=AttentionSpec(block_size=draft_block, per_token=DRAFT_TOKENS),
+        spec=AttentionSpec(
+            block_size=draft_block,
+            per_token=DRAFT_TOKENS,
+            alignment=DRAFT_TOKENS,
+        ),
         manager_cls=draft_manager,
         is_draft=True,
     )
@@ -106,9 +110,24 @@ def test_non_sliding_window_draft_is_left_alone():
     assert fit(None, configs) is configs
 
 
-def test_too_small_target_page_is_refused():
+def test_small_target_block_is_scaled_to_fit_draft_page():
+    for block_size in (128, 256):
+        out = fit(None, _configs(block_size=block_size, draft_block=block_size))
+        assert out["target"].spec.block_size == 2816
+        assert out["target"].spec.page_size_bytes == 2816 * TARGET_TOKENS
+        assert out["draft"].spec.block_size == 128
+        assert out["draft"].spec.page_size_padded == 2816 * TARGET_TOKENS
+
+
+def test_target_scaling_preserves_non_max_target_specs():
     configs = _configs(block_size=256, draft_block=256)
-    assert fit(None, configs) is configs
+    configs["indexer"] = Config(
+        spec=MLAAttentionSpec(block_size=256, per_token=TARGET_TOKENS // 2)
+    )
+    out = fit(None, configs)
+    assert out["target"].spec.block_size == 2816
+    assert out["indexer"].spec.block_size == 256
+    assert out["draft"].spec.page_size_padded == 2816 * TARGET_TOKENS
 
 
 def test_mla_draft_spec_is_refused():

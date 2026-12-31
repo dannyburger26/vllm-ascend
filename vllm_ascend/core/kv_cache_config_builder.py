@@ -180,7 +180,11 @@ def _fit_windowed_draft_pages(vllm_config, configs):
     draft whose page is larger than the target page makes unify raise and
     drop us into the full-attention fallback. Shrink each draft block until
     its page fits the target page (padded up), keeping the sliding-window
-    manager so out-of-window draft KV can be freed.
+    manager so out-of-window draft KV can be freed. If the draft is already at
+    its smallest kernel block (128 tokens) and still has a larger page, raise
+    the target block size by the smallest integer factor that fits the draft
+    page (e.g. 256 -> 2816 tokens for a 5-layer BF16 GQA draft next to an FP8
+    MLA target).
     """
     if not configs:
         return configs
@@ -194,13 +198,21 @@ def _fit_windowed_draft_pages(vllm_config, configs):
     }
     if not drafts:
         return configs
-    if any(not issubclass(config.manager_cls, SlidingWindowManager) for config in drafts.values()):
+    if any(
+        not issubclass(config.manager_cls, SlidingWindowManager)
+        for config in drafts.values()
+    ):
         return configs
-    targets = [config.spec for config in configs.values() if not getattr(config, "is_draft", False)]
+    targets = {
+        name: config
+        for name, config in configs.items()
+        if not getattr(config, "is_draft", False)
+    }
     if not targets:
         return configs
-    target_page = max(spec.page_size_bytes for spec in targets)
-    result = configs.copy()
+    target_page = max(config.spec.page_size_bytes for config in targets.values())
+
+    draft_specs = {}
     for name, config in drafts.items():
         spec = config.spec
         if not isinstance(spec, AttentionSpec) or isinstance(spec, MLAAttentionSpec):
@@ -217,16 +229,75 @@ def _fit_windowed_draft_pages(vllm_config, configs):
                 # Every Ascend GQA attention backend reports a 128-token
                 # minimum kernel block; never shrink below that.
                 if block % 2 or block // 2 < 128:
-                    return configs
+                    break
                 block //= 2
-            if block > max_block:
-                return configs
-            spec = replace(spec, block_size=block)
+            if block != spec.block_size:
+                spec = replace(spec, block_size=block)
+        draft_specs[name] = spec
+
+    result = configs.copy()
+    max_draft_page = max(spec.unpadded_page_size_bytes for spec in draft_specs.values())
+    if max_draft_page > target_page:
+        # Only the largest target specs set the unified page size; other
+        # target layers are rescaled by unify_kv_cache_spec_page_size later.
+        max_target_names = [
+            name
+            for name, config in targets.items()
+            if config.spec.page_size_bytes == target_page
+        ]
+        if not max_target_names:
+            return configs
+        scale = (max_draft_page + target_page - 1) // target_page
+        for _ in range(4096):
+            scaled_targets = {}
+            for name in max_target_names:
+                config = targets[name]
+                spec = config.spec
+                if not isinstance(spec, AttentionSpec) or spec.block_size <= 0:
+                    return configs
+                if spec.page_size_padded not in (
+                    None,
+                    spec.unpadded_page_size_bytes,
+                ):
+                    # A pre-padded target page is not necessarily block-scaled.
+                    return configs
+                scaled_targets[name] = replace(
+                    config,
+                    spec=replace(
+                        spec,
+                        block_size=spec.block_size * scale,
+                        page_size_padded=None,
+                    ),
+                )
+            new_target_page = max(
+                (
+                    scaled_targets[name].spec
+                    if name in scaled_targets
+                    else targets[name].spec
+                ).page_size_bytes
+                for name in targets
+            )
+            if new_target_page >= max_draft_page and all(
+                new_target_page % spec.get_block_stride_alignment() == 0
+                for spec in draft_specs.values()
+            ):
+                for name, config in scaled_targets.items():
+                    result[name] = config
+                target_page = new_target_page
+                break
+            scale += 1
+        else:
+            return configs
+
+    for name, spec in draft_specs.items():
         if target_page % spec.get_block_stride_alignment():
             return configs
         if spec.page_size_padded not in (None, target_page):
             return configs
-        result[name] = replace(config, spec=replace(spec, page_size_padded=target_page))
+        result[name] = replace(
+            configs[name],
+            spec=replace(spec, page_size_padded=target_page),
+        )
     return result
 
 
